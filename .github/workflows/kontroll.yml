@@ -1,0 +1,32 @@
+name: Kontroll av datainläsning (skriver inget)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  kontroll:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      # Den gren körningen startas på (normalt main). Gör att ändringar kan provas på en egen gren innan de går in i main.
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref_name }}
+      - name: Verktyg för PDF (samma som timkörningen)
+        continue-on-error: true
+        run: |
+          if command -v pdftotext >/dev/null; then exit 0; fi
+          for i in 1 2 3; do
+            if (sudo apt-get update -qq && sudo apt-get install -y -qq poppler-utils) >/dev/null 2>&1; then break; fi
+            echo "Installationen gick inte igenom (försök $i av 3)."; sleep 15
+          done
+          command -v pdftotext >/dev/null
+      - name: Lås upp datafilerna (bara i den här körningens arbetskopia – inget skrivs tillbaka)
+        env:
+          STATNYCKEL: ${{ secrets.STATNYCKEL }}
+        run: node skript/las.js upp
+      - name: Hämta varje källa på nytt och jämför med filerna i repot
+        run: python3 skript/kontroll.py

@@ -1,0 +1,64 @@
+name: Vakt – veckoanalysen
+
+# Körs varje gång veckoanalys.js eller veckoanalys-arkiv.js publiceras (av den schemalagda analysen).
+# Filerna ska vara LÅSTA (krypterade). Vakten låser upp dem i en tillfällig mapp med hemligheten STATNYCKEL och
+# granskar innehållet. Är de ogiltiga – eller olåsta – återställs de direkt till föregående version, så att fliken
+# aldrig visar halvfärdigt innehåll och ingenting olåst blir liggande.
+on:
+  push:
+    branches: [main]
+    paths: ["veckoanalys.js", "veckoanalys-arkiv.js"]
+  workflow_dispatch: {}
+
+permissions:
+  contents: write
+
+concurrency:
+  group: vakt
+  cancel-in-progress: false
+
+jobs:
+  vakt:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      STATNYCKEL: ${{ secrets.STATNYCKEL }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+      - name: Kontrollera veckoanalysen
+        id: k
+        continue-on-error: true
+        run: |
+          set +e
+          bash skript/vakt_granska.sh HEAD; kod=$?
+          echo "kod=$kod" >> "$GITHUB_OUTPUT"
+          exit $kod
+      # Kod 3 = vakten saknar nyckel och kan inte bedöma innehållet. Då rörs ingenting – en fungerande analys ska
+      # aldrig kastas bara för att vakten inte kan läsa den. Körningen blir röd så att det syns.
+      - name: Kan inte granska – rör inget
+        if: steps.k.outputs.kod == '3'
+        run: |
+          echo "Vakten kunde inte låsa upp veckoanalysen (STATNYCKEL saknas, har bytts eller filen saknar kopia för körningarna). Ingenting har ändrats."
+          exit 1
+      - name: Återställ till föregående version om den är ogiltig
+        if: steps.k.outputs.kod != '0' && steps.k.outputs.kod != '3'
+        run: |
+          if ! bash skript/vakt_granska.sh HEAD~1; then echo "Även föregående version är ogiltig eller går inte att granska – rör inget."; exit 1; fi
+          git checkout HEAD~1 -- veckoanalys.js veckoanalys-arkiv.js
+          # Det som läggs tillbaka ska vara låst – annars avbryts allt här.
+          node skript/las.js kontroll veckoanalys.js veckoanalys-arkiv.js
+          git config user.name "data-bot"
+          git config user.email "data-bot@users.noreply.github.com"
+          git commit -m "Vakt: återställde veckoanalysen (den nya versionen var ogiltig)" -- veckoanalys.js veckoanalys-arkiv.js
+          klar=nej
+          for i in 1 2 3; do
+            if git pull --rebase origin main && git push origin HEAD:main; then klar=ja; break; fi
+            git rebase --abort 2>/dev/null || true
+            sleep 10
+          done
+          # Körningen blir röd i båda fallen, men loggen ska säga som det är.
+          if [ "$klar" = ja ]; then echo "Den nya veckoanalysen var ogiltig och har återställts."
+          else echo "FEL: den nya veckoanalysen är ogiltig och återställningen gick INTE att publicera – den ogiltiga filen ligger kvar."; fi
+          exit 1

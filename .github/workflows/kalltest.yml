@@ -1,0 +1,22 @@
+name: Källtest nyheter (torrkörning, skriver inget)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      # Den gren körningen startas på (normalt main). Gör att ändringar kan provas på en egen gren innan de går in i main.
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref_name }}
+      - name: Torrkörning av nyhetshämtningen (skriver inget)
+        # Loggen är publik: raderna med själva rubrikerna (NP …) visas inte, bara sammanställningen per källa.
+        run: |
+          set -o pipefail
+          python3 skript/nyheter.py --torr | grep -v '^NP '

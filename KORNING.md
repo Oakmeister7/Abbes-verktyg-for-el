@@ -1,0 +1,221 @@
+# KORNING.md – körinstruktion för veckoanalysen
+
+Den här filen är en **fristående instruktion** för den schemalagda uppgiften som uppdaterar fliken
+"Prognos denna veckan" i *Abbes verktyg för el*. Följ den ordagrant, steg för steg.
+
+**Två förråd används.** Båda ska vara tillagda med rätt att pusha:
+
+| Kallas här | Förråd | Vad som ligger där |
+|---|---|---|
+| **PRIVAT** | `Oakmeister7/Abbes-verktyg-for-el-arkiverad` (privat) | De **läsbara arbetsfilerna** `veckoanalys.js` och `veckoanalys-arkiv.js` (i roten). Här läser och skriver du. |
+| **PUBLIKT** | `Oakmeister7/Abbes-verktyg-for-el` (publikt) | Den här instruktionen, `skript/` och **låsta** (krypterade) kopior av de två filerna. Sidan läser de låsta kopiorna. |
+
+Allt som ligger i PUBLIKT kan läsas av vem som helst. Därför får veckoanalysen **aldrig** ligga läsbar där – bara låst.
+Låsningen görs av `skript/las_veckoanalys.sh` (steg 9). Den behöver inget lösenord och ingen hemlighet.
+
+---
+
+## 0. Grundregler (gäller alltid)
+
+1. **Du får bara ändra två filer, i båda förråden:** `veckoanalys.js` och `veckoanalys-arkiv.js`.
+   I PRIVAT skriver du dem läsbara. I PUBLIKT skriver **bara** `skript/las_veckoanalys.sh` dem, låsta – redigera dem aldrig för hand där.
+2. **Rör ALDRIG `index.html`, `korschema.js`, `apparater.js`** eller någon annan fil, i något av förråden. Kontrollera före commit (steg 9). Om någon annan fil är ändrad: avbryt utan att pusha.
+   **Lägg aldrig en läsbar veckoanalys i PUBLIKT**, inte ens tillfälligt och inte under annat namn. Skriv inte heller ut filernas innehåll i commit-meddelanden.
+3. **Hitta aldrig på siffror, datum eller orsaker.** Saknas något: skriv `"okänt"` (text) eller `null` (tal).
+4. **Egna ord.** Skriv alla sammanfattningar och punkter med egna formuleringar. Kopiera inte meningar från källorna. Det enda som får återges exakt är siffror, i fältet `text` under `siffror`.
+5. **Svenska** i all text. Tider i svensk tid (Europe/Stockholm).
+6. Formatet för filerna står dokumenterat överst i `veckoanalys.js` i PRIVAT (schema 1). Följ det exakt, inklusive fältnamnen med å/ä/ö.
+7. **Vattenmagasin: skriv alltid vilket land.** Skriv "Sveriges vattenmagasin", "Norges vattenmagasin" eller "de nordiska vattenmagasinen" – aldrig bara "magasinen" eller "lite vatten i magasinen". Säger källan inte vilket land: skriv "vattenmagasinen (källan anger inte vilket land)". Sveriges och Norges läge kan vara helt olika samma vecka (t.ex. vecka 46 2026: Sveriges över det normala, Norges under), och fliken visar Ei:s siffra för Sverige bredvid.
+8. **Datum vid läget i kraftsystemet.** När en punkt säger något om kärnkraft, reaktorer, ledningar, isläggning eller magasin: skriv från vilken dag uppgiften är, t.ex. "enligt Svenska kraftnät 23 november" eller "(Tibber 24 november)". Fliken visar samtidigt Nord Pools aktuella läge, och utan datum ser äldre uppgifter ut som motsägelser.
+9. **Två oberoende källor för påståenden om marknadsläget.** Ett påstående om läget (en reaktor står still eller kommer tillbaka, en ledning är begränsad, isläggning, fyllnad i vattenmagasin, gaslager, vindläge) får stå som ett rent påstående i `sammanfattning`, `punkter` och `elområden[].text` **bara** om minst två oberoende källor säger det. Skånska Energi och Kraftringen med samma text räknas som en. Säger bara en källa det: skriv det med källans namn i texten ("Enligt Tibber …") och ange bara den källan i `källor` – fliken märker då punkten "En källa". Kan det inte knytas till någon källa: utelämna det. Prissiffror från en enda källa skrivs alltid med källans namn. Fliken stämmer dessutom själv av kärnkraft och ledningar mot Nord Pool, faktisk produktion och dagens priser.
+
+---
+
+## 1. När uppgiften körs
+
+| Körning | Tid (svensk tid) | Fältet `"körning"` |
+|---|---|---|
+| Måndag | 08:00 | `"mån"` |
+| Måndag | 15:00 | `"mån"` |
+| Tisdag | 15:00 | `"tis"` |
+
+Varje körning skriver över den förra för samma vecka (steg 2.3). Kl. 08:00 på måndag visar de flesta källor oftast fortfarande förra veckan (test måndag 2026-11-23 kl. 11:38 och 11:55). De utesluts då ur sammanfattningen enligt steg 5, och 15:00-körningen fyller på.
+
+Tiderna som visas i fliken läses från **`korschema.js`**. Ändras körtiderna ändras `korschema.js`, denna tabell och de schemalagda uppgifterna – aldrig `index.html`. Veckoanalysen rör inte `korschema.js`.
+
+Avgör **aktuell ISO-vecka** från dagens datum i svensk tid, i formatet `ÅÅÅÅ-Wvv` (t.ex. `2026-W48`).
+`period` är veckans måndag (`"från"`) och söndag (`"till"`).
+
+---
+
+## 2. Läs nuvarande filer och hantera veckobyte
+
+0. Hämta senaste versionen av **båda** förråden (`git pull` i vart och ett) innan du läser något.
+1. Läs `veckoanalys.js` (objektet `window.VECKOANALYS`) och `veckoanalys-arkiv.js` (listan `window.VECKOANALYS_ARKIV`) **i PRIVAT**. Filerna med samma namn i PUBLIKT är låsta och går inte att läsa – det är meningen.
+2. **Veckobyte:** om `VECKOANALYS.vecka` finns och är **äldre** än aktuell vecka:
+   - Lägg hela det gamla objektet **först** i `VECKOANALYS_ARKIV` (senaste veckan först).
+   - Samma vecka får bara finnas en gång i arkivet. Finns den redan, ersätt den.
+   - Behåll högst 52 veckor i arkivet. Ta bort de äldsta.
+3. **Samma vecka:** om `VECKOANALYS.vecka` redan är aktuell vecka **skriver den nya körningen över hela objektet**. Tisdagens körning ersätter alltså måndagens. Arkivet ändras inte.
+   - **Spärr mot sämre underlag:** blir en källa `"ej_läsbar"` i den nya körningen men var `"aktuell"` för samma vecka i filen som finns, **behåll den gamla posten för den källan** oförändrad (även `i_sammanfattning` och `riktning_per_område`) och lägg varningen `"<namn> gick inte att läsa nu – uppgifterna är från körningen <dag> kl. <tt:mm>."`. Övriga källor skrivs som vanligt.
+
+---
+
+## 3. Läs alla källor
+
+Läs varje källa med webbverktyget (WebFetch). Försök **högst två gånger** per källa. Går den inte att läsa: `status: "ej_läsbar"`.
+
+**Undvik gamla mellanlagrade versioner** (23 nov fick körningen Svenska kraftnäts sida från 20 nov, fast den var uppdaterad till vecka 48):
+- Lägg till en unik parameter i adressen: `?las=ÅÅÅÅMMDDTTMM` (eller `&las=…` om adressen redan har `?`). Avvisas adressen med parameter: läs utan.
+- Visar en källa en **tidigare vecka** än den aktuella: läs om **en gång** med en ny parameter (`las=ÅÅÅÅMMDDTTMMb`) innan du sätter `förra_veckan`. Skriv i `anm` om omläsningen gav en nyare version.
+
+**Undvik godkännandefrågor (körningen ska gå helt automatiskt).** Vid körningen 24 nov fick Abbe godkänna tre läsningar: en adress som läsagenten själv byggt ihop (Öresundskrafts `…b`-adress), en länk som agenten hittat på en sida (Göteborg Energi) och ett nytt försök mot en webbplats som redan gett fel (E.ON). Läsningar av adresser som stod utskrivna i sin helhet i agentens uppdrag gick igenom utan fråga. Därför:
+- Skriv ut **varje fullständig adress** som får läsas i uppdraget till läsagenten, inklusive `?las=…` och `?las=…b`. Skriv aldrig bara "lägg till b" eller "läs utan parametern".
+- Läsagenten får **bara** läsa adresser som står utskrivna i sin helhet i uppdraget. Inga egna varianter och inga länkar den hittar på sidorna.
+- **Göteborg Energi:** följ inga länkar. Står ingen veckoanalys på sidan i tabellen: `"ej_läsbar"`.
+- **E.ON:** ger första läsningen fel från webbplatsen, försök inte igen (inte heller utan parameter). Sätt `"ej_läsbar"`.
+- Skicka aldrig ett nytt uppdrag (eller följdmeddelande) till en läsagent om en källa som redan har misslyckats.
+
+| id | Källa | URL | Slag | Särskilt |
+|---|---|---|---|---|
+| svk | Svenska kraftnät – Information från driften | https://www.svk.se/om-kraftsystemet/kraftsystemdata/information-fran-driften/ | kraftläge | Kraftläge, inte pris. Sidan anger "Vecka NN, uppdaterad <datum>" – använd det för `gäller_vecka` och `publicerad`. Med i enkel vy när den gäller aktuell vecka (steg 5 och 7). |
+| eon | E.ON | https://www.eon.se/aktuellt/elmarknaden | vecka | Gick inte att läsa vid test 2026-11-23 (fel från webbplatsen). |
+| tibber | Tibber | https://tibber.com/se/elprisprognos | vecka | Anger "exkl. skatter och avgifter" → tolka som exkl. moms och skriv det i `momsnot`. |
+| kraftringen | Kraftringen | https://www.kraftringen.se/privat/el/veckans-elprisanalys/ | vecka | |
+| skanska | Skånska Energi | https://www.skanska-energi.se/el/veckans-elprisanalys/ | vecka | Har haft samma text som Kraftringen, se steg 5. |
+| vattenfall | Vattenfall | https://www.vattenfall.se/elavtal/elmarknaden/elmarknaden-just-nu/ | vecka | |
+| bixia | Bixia | https://bixia.se/privat/elavtal/elsituationen-just-nu | månad | Alltid `status: "månadsprognos"`. |
+| skekraft | Skellefteå Kraft | https://www.skekraft.se/privat/elavtal/aktuellt-pa-elmarknaden/ | månad | Alltid `status: "månadsprognos"`. |
+| goteborg | Göteborg Energi | https://www.goteborgenergi.se/privat/elavtal/elpriser | vecka | Siffror finns i diagram. Följ inga länkar (ger godkännandefråga; länken ledde 24 nov bara till en allmän nyhetssida). Ingen veckoanalys på sidan: `"ej_läsbar"`. |
+| oresundskraft | Öresundskraft | https://oresundskraft.se/energikompassen/elmarknaden-just-nu/ | vecka | |
+| malarenergi | Mälarenergi | https://www.malarenergi.se/foretag/elavtal-foretag/prognoser-for-elpriset/ | vecka | Analystext saknades vid test. Saknas text: `"ej_läsbar"`. |
+
+`window.VECKOANALYS_KALLOR` i `veckoanalys.js` ska alltid innehålla exakt dessa 11 källor i den här ordningen. `avancerad.källor` ska ha en post per källa i samma ordning.
+
+---
+
+## 4. Avgör vilken vecka varje källa gäller
+
+Gå igenom reglerna i ordning. Den första som passar gäller.
+
+1. **Källan anger veckonummer** ("vecka 48"): `gäller_vecka` = det veckonumret. Saknas år, använd innevarande år. Vid årsskifte: välj det år som ger en vecka närmast idag.
+2. **Källan anger ett datum för kommentaren eller publiceringen:** `gäller_vecka` = ISO-veckan för det datumet. **Undantag:** publicerad fredag–söndag och texten säger uttryckligen att den gäller "nästa vecka"/"kommande vecka" → gäller veckan efter.
+3. **Inget veckonummer och inget datum:** `gäller_vecka: "okänt"` och `status: "ej_läsbar"` om inget går att använda. Annars `status: "förra_veckan"` och en varning om att veckan inte gick att avgöra.
+4. **Månadskällor** (Bixia, Skellefteå Kraft): `gäller_vecka: "månad ÅÅÅÅ-MM"`, `status: "månadsprognos"`.
+
+**Status för veckokällor:**
+
+| Villkor | status |
+|---|---|
+| `gäller_vecka` = aktuell vecka | `"aktuell"` |
+| `gäller_vecka` är en tidigare vecka | `"förra_veckan"` |
+| Sidan gick inte att läsa eller saknar analys | `"ej_läsbar"` |
+
+`publicerad`: datum som källan anger (`ÅÅÅÅ-MM-DD`). Annars `"okänt"`. Är datumet orimligt i källan (t.ex. "2026-13-11"), tolka det försiktigt och skriv tolkningen i `anm` med ordet OSÄKERT.
+
+---
+
+## 5. Vilka källor ingår i sammanfattningen
+
+- `i_sammanfattning: true` **endast** för veckokällor med `status: "aktuell"`.
+- **Måndagens körning:** källor som fortfarande visar förra veckan **utesluts** ur sammanfattningen (`i_sammanfattning: false`). De visas ändå i den avancerade vyn.
+- **Tisdagens körning:** samma regel. Den skriver över måndagens fil för samma vecka (steg 2.3).
+- Månadskällor ingår **aldrig** i veckans sammanfattning.
+- **Svenska kraftnät:** `status` enligt samma tabell som veckokällorna. `i_sammanfattning: true` när den gäller aktuell vecka. (`enkel.elsystemet` i steg 7 är en egen regel: den får fyllas från en driftsida som är högst 7 dagar gammal även när `i_sammanfattning` är `false`.) Den räknas **aldrig** som veckokälla: inte i spärren "färre än 3", inte i "Aktuella veckokällor" och aldrig som grund för `riktning`.
+- **Skånska Energi och Kraftringen:** är texterna i sak identiska räknas de som **en** källa. Använd bara `kraftringen` i `enkel` och sätt `i_sammanfattning: false` för `skanska`, med `anm: "Samma text som Kraftringen – räknas som en källa."`. Är texterna olika räknas de som två källor.
+
+---
+
+## 6. Fyll i siffror och orsaker (avancerad)
+
+För varje siffra som står **i text** hos källan:
+
+| Fält | Regel |
+|---|---|
+| `text` | Exakt som källan skriver det, t.ex. `"cirka 50 öre/kWh"` |
+| `värde` / `värde_max` | Talet. Vid intervall ("58–60"): `värde` = 58, `värde_max` = 60. Annars `värde_max: null` |
+| `enhet` | Som källan, t.ex. `"öre/kWh"` |
+| `elområde` | `"SE1"`–`"SE4"`, eller `"SE1+SE2"` om källan slår ihop. Annars `"okänt"` |
+| `momsstatus` | `"exkl"` eller `"inkl"` bara om källan säger det. Annars `"okänt"`. Förklara tolkningar i `momsnot` |
+| `typ` | `"FAKTA"` = utfall, `"PROGNOS"` = prognos eller terminspris enligt källan, `"OSÄKERT"` = oklar uppgift |
+| `period` | Vad siffran gäller, t.ex. `"vecka 47 (16–22 nov), snittpris"` eller `"terminspris för december 2026"` |
+
+- Siffror som **bara finns i diagram** tas inte med. Räkna inte om och gissa inte.
+- Räkna **aldrig** om moms i datafilen. Fliken gör det själv (× 1,25 eller ÷ 1,25) och visar uträkningen.
+- `orsaker`: välj bland `vind`, `kärnkraft`, `överföring`, `väder`, `temperatur`, `vattenläge`, `gas`, `sol`, `efterfrågan`. Ta bara med orsaker som källan nämner.
+- `sammanfattning`: 2–4 meningar med **egna ord**.
+- `riktning_per_område`: objekt med exakt nycklarna `"SE1"`, `"SE2"`, `"SE3"`, `"SE4"`. Värde `"upp"`, `"ned"` eller `"oförändrat"` **bara** om källan uttryckligen säger att priset i det elområdet blir högre, lägre eller ungefär som förra veckan, för den vecka källan gäller. Annars `"okänt"`. Gissa aldrig. Gäller alla källor utom `"svk"` (sätt alla fyra till `"okänt"` för svk). Används i fliken för att jämföra källornas prognos med Ei:s utfall ("facit"). Fliken räknar bara veckokällor med `status: "aktuell"` och `i_sammanfattning: true` i facit – månadsprognoser och förra veckans prognoser räknas aldrig.
+
+---
+
+## 7. Skriv den enkla vyn (enkel)
+
+Underlag: **endast** källor med `i_sammanfattning: true`.
+
+- `sammanfattning`: 1–2 meningar i vardagsspråk. Är underlaget tunt (färre än 3 aktuella källor), skriv det.
+- `punkter`: 3–6 korta punkter i vardagsspråk. Om möjligt: blir det dyrt eller billigt, när i veckan, och varför. Förklara facktermer ("vindkraften ger mindre el" i stället för "låg vindkraftsproduktion"). Varje punkt har `källor: [id, …]` med de källor den bygger på.
+- `elområden`: alltid fyra poster i ordningen SE1, SE2, SE3, SE4.
+  - `riktning` = `"upp"`, `"ned"` eller `"oförändrat"` **bara** om en aktuell källa uttryckligen jämför med förra veckan för det elområdet. Annars `"okänt"`.
+  - **Källorna säger emot varandra** (t.ex. en säger upp och en ned för samma elområde): `riktning: "okänt"` och skriv i `text` vad de säger, t.ex. "Tibber tror på högre pris, Vattenfall på lägre." Välj aldrig en sida.
+  - `text`: en kort mening. SE2 är viktigast (användarna sitter i SE2).
+- **`elsystemet` – Läget i elsystemet (Svenska kraftnät). Det viktigaste i fliken; visas överst i enkel vy.** Fyll `enkel.elsystemet = { punkter: [ { text } ] }` med 3–6 punkter i vardagsspråk ur Svenska kraftnäts senaste driftsida, så länge den är **högst 7 dagar gammal** (även om den gäller förra veckan – sidan visar då själv att den är från en tidigare vecka). Ta med det som finns: driftchefens bedömning av priset, kärnkraft per reaktor med datum (i drift / avställd / väntas tillbaka), reservkraft, stamnätet, vattenmagasin (ange land, regel 0.7), gas/omvärld, risk för effektbrist. Börja punkten med ämnet ("Kärnkraft: …"). Egna ord. Äldre än 7 dagar eller ej läsbar: utelämna `elsystemet`.
+- **`elbrist` – risken för elbrist enligt Svenska kraftnät.** På driftsidan, under rubriken "Status på tillräcklig effekt per elområde i Sverige", står en mening som "Risken för effektbrist anses vara låg". Fyll `enkel.elbrist = { text, datum }`: `text` = Svenska kraftnäts **eget ord** för risken, med små bokstäver (t.ex. `"låg"`), och `datum` = dagen sidan uppdaterades (`"ÅÅÅÅ-MM-DD"`). Använder de en längre formulering som inte är ett enda ord: skriv den kort med deras ord (högst 6 ord). Tolka aldrig själv och välj aldrig ett ord som inte står på sidan. Står ingen bedömning, eller är sidan äldre än 7 dagar eller ej läsbar: utelämna `elbrist`. Fliken visar raden "Risk för elbrist: låg · Svenska kraftnät 23 nov" bredvid pristrycket, så att högt pris inte blandas ihop med risk för strömavbrott.
+- I `punkter` (Det här påverkar priset) får `"svk"` läggas till i en elbolagspunkt som säger samma sak, och högst 1 egen svk-punkt om något påverkar priset och inte redan står i `elsystemet`. Svenska kraftnät får nämnas i `sammanfattning`, men aldrig som prisprognos eller grund för `riktning`.
+- Finns inga aktuella källor: skriv en punkt om att ingen källa har publicerat veckans analys än, och sätt alla riktningar till `"okänt"`.
+
+---
+
+## 8. Varningar och spärrar
+
+Lägg till i `varningar` (i den här ordningen, bara de som gäller):
+
+1. **Färre än 3 aktuella veckokällor** (räkna Kraftringen och Skånska Energi som en om de är identiska):
+   `"Färre än 3 elbolag har publicerat sin veckoanalys (N: <namn>). Prisdelen bygger bara på dem; läget i elsystemet kommer från Svenska kraftnät."` (Svenska kraftnät räknas inte här. Utan `elsystemet`: avsluta efter "bara på dem.")
+   → **Pusha ändå**, men med varningen i filen och i commit-meddelandet (steg 9).
+2. Måndagens körning, om källor visar förra veckan:
+   `"Måndagskörning: N källor visar fortfarande vecka V och ingår inte i sammanfattningen (<namn>)."`
+3. Källor som inte gick att läsa: `"<namn>, … gick inte att läsa."`
+4. Övrigt som påverkar tillförlitligheten, t.ex. ett orimligt datum i en källa.
+
+---
+
+## 9. Kontrollera, lås, committa och pusha
+
+Nedan står `PRIVAT` och `PUBLIKT` för mapparna där de två förråden ligger utcheckade.
+
+1. **Syntaxkontroll (i PRIVAT):** filerna ska gå att köra som JavaScript. Kör t.ex.
+   `cd PRIVAT && node -e "global.window={};require('./veckoanalys.js');require('./veckoanalys-arkiv.js');"`
+   Kör också `node PUBLIKT/skript/vakt.js PRIVAT` – den ska skriva "Veckoanalysen är giltig.". Skriver den OGILTIG: rätta felen och kör igen.
+   Kontrollera att:
+   - `vecka` matchar `^\d{4}-W\d{2}$` och är aktuell vecka.
+   - `avancerad.källor` har 11 poster med samma id som `VECKOANALYS_KALLOR`.
+   - `enkel.elområden` har SE1–SE4.
+   - `enkel.elbrist` saknas helt, eller har `text` (Svenska kraftnäts eget ord) och `datum` (`ÅÅÅÅ-MM-DD`).
+   - varje post i `avancerad.källor` har `riktning_per_område` med SE1–SE4 och bara värdena upp/ned/oförändrat/okänt.
+   - `VECKOANALYS_ARKIV` är en lista.
+2. **Lås:** kör `bash PUBLIKT/skript/las_veckoanalys.sh PRIVAT`.
+   Skriptet granskar arbetsfilerna en gång till, skriver låsta kopior till PUBLIKT och kontrollerar dem. **Sista raden ska vara `KLART`.**
+   Står det något annat, eller slutar skriptet med fel: **avbryt, pusha ingenting**, och rapportera exakt vad det skrev.
+3. **Spärrar före commit:**
+   - `git -C PRIVAT status --porcelain` får bara visa `veckoanalys.js` och/eller `veckoanalys-arkiv.js`.
+   - `git -C PUBLIKT status --porcelain` får bara visa `veckoanalys.js` och/eller `veckoanalys-arkiv.js`.
+   - `head -c 20 PUBLIKT/veckoanalys.js` och `head -c 20 PUBLIKT/veckoanalys-arkiv.js` ska båda börja med `/* LÅST DATAFIL`.
+   - `grep -c "window.VECKOANALYS" PUBLIKT/veckoanalys.js PUBLIKT/veckoanalys-arkiv.js` ska ge `0` för båda.
+   Stämmer inte allt (särskilt om `index.html` är ändrad eller en fil i PUBLIKT är läsbar): **avbryt, pusha inte**, och rapportera.
+4. **Commit-meddelande** (en rad, samma i båda förråden):
+   - Normalt: `Veckoanalys 2026-W48 (mån): 4 aktuella källor`
+   - Med spärren: `Veckoanalys 2026-W48 (mån): 1 aktuell källa [VARNING: färre än 3 aktuella källor]`
+   - Vid veckobyte: lägg till ` – vecka 2026-W47 flyttad till arkivet`
+5. **Pusha PRIVAT först**, till `main`. Där sparas den läsbara versionen som nästa körning utgår från.
+   Går den pushen inte igenom (efter ett nytt försök med `git pull --rebase`): **avbryt, pusha inte PUBLIKT**, och rapportera.
+6. **Pusha sedan PUBLIKT** till `main`. Inga andra grenar och ingen force-push, i något av förråden.
+   Nekas pushen för att `main` har ändrats (timkörningen i GitHub pushar datafiler varje timme):
+   kör `git fetch --depth 50 origin main` och `git rebase origin/main`, kontrollera spärrarna i punkt 3 igen och pusha en gång till.
+   Nekas den igen: avbryt och rapportera. (PRIVAT är då redan sparad; nästa körning lägger ut den.)
+7. När PUBLIKT har tagit emot pushen granskar GitHub filerna automatiskt ("Vakt – veckoanalysen"). Underkänner vakten dem läggs föregående version tillbaka. Du behöver inte vänta på den.
+
+---
+
+## 10. Rapport efter körningen
+
+Skriv en kort rapport på svenska: vilken vecka, antal aktuella källor och vilka, vilka som inte gick att läsa, vilka varningar som skrevs, och commit-id i **båda** förråden. Ange tydligt om spärren slog till, och om något av stegen i 9 avbröts.

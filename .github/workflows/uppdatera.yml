@@ -1,0 +1,186 @@
+name: Uppdatera data
+
+# Startas i första hand utifrån (cron-job.org -> workflow_dispatch), varje timme 06–22 svensk tid.
+# GitHubs eget schema nedan är bara reserv – GitHub kan fördröja eller tappa schemalagda körningar.
+on:
+  workflow_dispatch:
+    inputs:
+      simulera_fel:
+        description: "Test: låtsas att en källa är nere (umm, ei, pris, produktion eller nyheter). Lämna tomt normalt."
+        required: false
+        default: ""
+      prova_vanta:
+        description: "Test: skriv ja för att prova väntjobbet för morgondagens priser (tre snabba försök, ändrar ingen fil). Lämna tomt normalt."
+        required: false
+        default: ""
+  schedule:
+    - cron: "17 * * * *"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: uppdatera
+  cancel-in-progress: false
+
+jobs:
+  uppdatera:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      SIMULERA_FEL: ${{ github.event.inputs.simulera_fel }}
+    outputs:
+      vanta: ${{ steps.behov.outputs.vanta }}
+    steps:
+      # Alltid senaste main – en körning som väntat i kö ska inte arbeta på en gammal kopia.
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+
+      # Paketservern svarar ibland inte (hände 2026-11-29 kl. 19:52: "Unable to locate package"). Då provas det igen,
+      # och går det ändå inte faller bara Ei-steget – övriga källor hämtas och publiceras som vanligt.
+      - name: Installera pdftotext (för Ei:s PDF)
+        continue-on-error: true
+        run: |
+          if command -v pdftotext >/dev/null; then exit 0; fi
+          for i in 1 2 3; do
+            if (sudo apt-get update -qq && sudo apt-get install -y -qq poppler-utils) >/dev/null 2>&1; then break; fi
+            echo "Installationen gick inte igenom (försök $i av 3)."; sleep 15
+          done
+          command -v pdftotext >/dev/null
+
+      # Datafilerna ligger låsta (krypterade) i förrådet: det som hämtas från andra ska inte gå att läsa utan
+      # verktygets lösenord. Här låses de upp i den här körningens arbetskopia, så att skripten kan läsa förra
+      # körningens fil. Kräver hemligheten STATNYCKEL; saknas den körs allt ändå, men utan minne.
+      - name: Lås upp datafilerna (bara i arbetskopian)
+        env:
+          STATNYCKEL: ${{ secrets.STATNYCKEL }}
+        run: node skript/las.js upp
+
+      # Körningarnas publika nyckel. Med den kan veckoanalysens schemalagda körning – som inte har STATNYCKEL – låsa
+      # sina filer så att vakten här i GitHub kan läsa dem. Nyckeln är härledd ur STATNYCKEL men är inte hemlig.
+      # Filen skrivs bara om den saknas eller om hemligheten har bytts.
+      - name: Körningarnas publika nyckel (skript/korningsnyckel-publik.pem)
+        continue-on-error: true
+        env:
+          STATNYCKEL: ${{ secrets.STATNYCKEL }}
+        run: node skript/las.js korningsnyckel
+
+      - name: Nord Pool – driftmeddelanden (umm.js)
+        id: umm
+        continue-on-error: true
+        run: python3 skript/umm.py umm.js
+
+      - name: Ei – Läget på elmarknaden (ei.js)
+        id: ei
+        continue-on-error: true
+        run: python3 skript/ei.py ei.js
+
+      - name: Spotpris idag och imorgon (pris.js)
+        id: pris
+        continue-on-error: true
+        run: python3 skript/pris.py
+
+      # Rubriker till "El nyhetsflöde". Faller den behålls förra filen – övriga data påverkas inte.
+      # Skriptet avslutar med fel först när INGEN källa gick att läsa; då blir körningen röd i sista steget.
+      - name: Nyhetsrubriker (nyheter.js)
+        id: nyheter
+        continue-on-error: true
+        run: python3 skript/nyheter.py
+
+      - name: Kontrollera datafilerna, stäm av mot faktisk produktion och skriv status.js
+        id: status
+        env:
+          UTFALL_UMM: ${{ steps.umm.outcome }}
+          UTFALL_EI: ${{ steps.ei.outcome }}
+          UTFALL_PRIS: ${{ steps.pris.outcome }}
+        run: python3 skript/status.py
+
+      # Källan lägger ut morgondagens priser strax efter 13:00, ofta någon minut efter att den här körningen läst.
+      # Steget svarar bara ja eller nej; själva väntan sker i jobbet "vanta" längst ned. Det kan inte fälla körningen.
+      # Det måste ligga här, före låsningen: frågan besvaras genom att läsa pris.js.
+      - name: Behöver morgondagens priser väntas in?
+        id: behov
+        continue-on-error: true
+        env:
+          VANTA_PROV: ${{ github.event.inputs.prova_vanta }}
+        run: python3 skript/vanta_pris.py --behovs >> "$GITHUB_OUTPUT"
+
+      # Lås igen. En fil vars innehåll inte ändrats blir exakt den som redan är publicerad (ingen onödig ändring).
+      # Går låsningen inte igenom stannar körningen här och ingenting publiceras.
+      - name: Lås datafilerna och kontrollera att ingen är olåst
+        env:
+          STATNYCKEL: ${{ secrets.STATNYCKEL }}
+        run: |
+          node skript/las.js las
+          node skript/las.js kontroll
+
+      - name: Spärr – bara datafilerna får ändras
+        run: |
+          andrade=$(git status --porcelain | sed 's/^...//' | grep -v -E '^((umm|ei|pris|status|nyheter|nyheter-arkiv)\.js|skript/korningsnyckel-publik\.pem)$' || true)
+          if [ -n "$andrade" ]; then echo "Andra filer ändrade: $andrade"; exit 1; fi
+
+      - name: Committa och pusha om något ändrats
+        run: |
+          git config user.name "data-bot"
+          git config user.email "data-bot@users.noreply.github.com"
+          mkdir -p /tmp/ny
+          for f in umm.js ei.js pris.js status.js nyheter.js nyheter-arkiv.js; do if [ -f "$f" ]; then cp "$f" /tmp/ny/; fi; done
+          if [ -f skript/korningsnyckel-publik.pem ]; then cp skript/korningsnyckel-publik.pem /tmp/ny/korningsnyckel-publik.pem; fi
+          # Lägg alltid de nya datafilerna ovanpå senaste main. Då kan det aldrig bli en krock,
+          # även om något annat publicerats medan körningen gick.
+          for i in 1 2 3; do
+            git fetch -q origin main
+            git reset -q --hard origin/main
+            cp /tmp/ny/*.js .
+            # Sista spärren: en olåst datafil får aldrig publiceras.
+            node skript/las.js kontroll
+            git add umm.js ei.js pris.js status.js nyheter.js nyheter-arkiv.js 2>/dev/null || true
+            if [ -f /tmp/ny/korningsnyckel-publik.pem ]; then cp /tmp/ny/korningsnyckel-publik.pem skript/korningsnyckel-publik.pem; git add skript/korningsnyckel-publik.pem; fi
+            if git diff --cached --quiet; then echo "Ingen ändring."; exit 0; fi
+            git commit -q -m "Data: uppdatering $(date -u +%Y-%m-%dT%H:%MZ)"
+            git push -q origin HEAD:main && exit 0
+            sleep 10
+          done
+          exit 1
+
+      - name: Markera körningen som misslyckad om en källa föll
+        if: steps.status.outputs.fel != '' || steps.status.outcome != 'success' || steps.nyheter.outcome != 'success'
+        run: |
+          echo "Källor som föll: ${{ steps.status.outputs.fel }} (status-steget: ${{ steps.status.outcome }}, nyhetsrubrikerna: ${{ steps.nyheter.outcome }})"
+          exit 1
+
+      # Larm. Allt som sidan läser ska vara låst – även filer som den här körningen aldrig rör (veckoanalysen,
+      # körschemat, apparatlistan). Steget tittar på det som faktiskt ligger publicerat på main, inte på arbetskopian,
+      # och gör körningen röd (mejl) om någon .js-fil i roten ligger olåst. Det ändrar ingenting.
+      - name: Larm om någon fil i roten ligger olåst
+        if: always()
+        run: |
+          git fetch -q origin main
+          fel=""
+          for f in $(git ls-tree --name-only origin/main | grep '\.js$'); do
+            git show "origin/main:$f" > /tmp/larm.js
+            node skript/las.js ar-last /tmp/larm.js "$f" || fel="$fel $f"
+          done
+          if [ -n "$fel" ]; then echo "OLÅST PÅ MAIN:$fel"; exit 1; fi
+          echo "Alla .js-filer i roten är låsta."
+
+  # Körs bara när steget "Behöver morgondagens priser väntas in?" svarat ja, i praktiken efter körningen kl. 13:05.
+  # Försöker på fasta klockslag 13:09–13:45 tills alla fyra elområden finns, och publicerar då bara pris.js.
+  # Jobbet kan aldrig göra körningen röd: går något fel här tar nästa timkörning över, precis som förut.
+  vanta:
+    name: Vänta in morgondagens priser
+    needs: uppdatera
+    if: ${{ !cancelled() && needs.uppdatera.outputs.vanta == 'ja' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 55
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - name: Försök igen på fasta klockslag tills alla fyra elområden finns
+        env:
+          VANTA_PROV: ${{ github.event.inputs.prova_vanta }}
+          STATNYCKEL: ${{ secrets.STATNYCKEL }}
+        run: python3 skript/vanta_pris.py
