@@ -50,7 +50,10 @@ Avgör **aktuell ISO-vecka** från dagens datum i svensk tid, i formatet `ÅÅÅ
 
 ## 2. Läs nuvarande filer och hantera veckobyte
 
-0. Hämta senaste versionen av **båda** förråden (`git pull` i vart och ett) innan du läser något.
+0. Hämta senaste versionen av **båda** förråden innan du läser något. Kör i vart och ett:
+   `git fetch origin` och sedan `git checkout -B main origin/main`.
+   Då står du på `main` med exakt GitHubs version, även om sessionen startade på en lös version (detached HEAD) eller med en gammal lokal `main` från före rensningen av PUBLIKT 29 nov 2026. Ett misslyckat `git pull` av den anledningen betyder **inte** att förrådet inte går att nå.
+   Gör detta **bara här, före allt arbete** – aldrig efter en commit, för då försvinner körningens commit. Vägrar kommandot (t.ex. för att en fil redan är ändrad): avbryt och rapportera exakt vad det skrev.
 1. Läs `veckoanalys.js` (objektet `window.VECKOANALYS`) och `veckoanalys-arkiv.js` (listan `window.VECKOANALYS_ARKIV`) **i PRIVAT**. Filerna med samma namn i PUBLIKT är låsta och går inte att läsa – det är meningen.
 2. **Veckobyte:** om `VECKOANALYS.vecka` finns och är **äldre** än aktuell vecka:
    - Lägg hela det gamla objektet **först** i `VECKOANALYS_ARKIV` (senaste veckan först).
@@ -207,10 +210,11 @@ Nedan står `PRIVAT` och `PUBLIKT` för mapparna där de två förråden ligger 
    - Med spärren: `Veckoanalys 2026-W48 (mån): 1 aktuell källa [VARNING: färre än 3 aktuella källor]`
    - Vid veckobyte: lägg till ` – vecka 2026-W47 flyttad till arkivet`
 5. **Pusha PRIVAT först**, till `main`. Där sparas den läsbara versionen som nästa körning utgår från.
+   **Spärr före varje push (i båda förråden, även efter `git pull --rebase` eller `git rebase`):** `git rev-list --count origin/main..HEAD` ska ge `1` – bara körningens egen commit. Ger den något annat: **avbryt, pusha ingenting**, och rapportera talet. (Skyddar mot att gamla commits från före rensningen följer med upp.)
    Går den pushen inte igenom (efter ett nytt försök med `git pull --rebase`): **avbryt, pusha inte PUBLIKT**, och rapportera.
 6. **Pusha sedan PUBLIKT** till `main`. Inga andra grenar och ingen force-push, i något av förråden.
    Nekas pushen för att `main` har ändrats (timkörningen i GitHub pushar datafiler varje timme):
-   kör `git fetch --depth 50 origin main` och `git rebase origin/main`, kontrollera spärrarna i punkt 3 igen och pusha en gång till.
+   kör `git fetch --depth 50 origin main` och `git rebase origin/main`, kontrollera spärrarna i punkt 3 och spärren i punkt 5 igen och pusha en gång till.
    Nekas den igen: avbryt och rapportera. (PRIVAT är då redan sparad; nästa körning lägger ut den.)
 7. När PUBLIKT har tagit emot pushen granskar GitHub filerna automatiskt ("Vakt – veckoanalysen"). Underkänner vakten dem läggs föregående version tillbaka. Du behöver inte vänta på den.
 
