@@ -211,6 +211,7 @@ Nedan står `PRIVAT` och `PUBLIKT` för mapparna där de två förråden ligger 
    - Vid veckobyte: lägg till ` – vecka 2026-W47 flyttad till arkivet`
 5. **Pusha PRIVAT först**, till `main`. Där sparas den läsbara versionen som nästa körning utgår från.
    **Spärr före varje push (i båda förråden, även efter `git pull --rebase` eller `git rebase`):** `git rev-list --count origin/main..HEAD` ska ge `1` – bara körningens egen commit. Ger den något annat: **avbryt, pusha ingenting**, och rapportera talet. (Skyddar mot att gamla commits från före rensningen följer med upp.)
+   **Kontrollera spärren i båda förråden innan du pushar PRIVAT.** Annars kan PRIVAT få veckans analys medan PUBLIKT stoppas, och då visar sidan den gamla tills nästa körning.
    Går den pushen inte igenom (efter ett nytt försök med `git pull --rebase`): **avbryt, pusha inte PUBLIKT**, och rapportera.
 6. **Pusha sedan PUBLIKT** till `main`. Inga andra grenar och ingen force-push, i något av förråden.
    Nekas pushen för att `main` har ändrats (timkörningen i GitHub pushar datafiler varje timme):
