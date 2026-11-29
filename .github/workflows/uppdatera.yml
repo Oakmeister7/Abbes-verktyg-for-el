@@ -165,6 +165,22 @@ jobs:
           if [ -n "$fel" ]; then echo "OLÅST PÅ MAIN:$fel"; exit 1; fi
           echo "Alla .js-filer i roten är låsta."
 
+      # Larm 2. Historiken rensades 29 nov 2026 och börjar sedan dess i en enda commit (RENSAD_ROT). Äldre versioner
+      # innehöll läsbara data. Steget gör körningen röd om gammal historik har kommit tillbaka till main: en annan
+      # eller ytterligare startpunkt, eller en commit som är skriven före rensningen. Det ändrar ingenting.
+      - name: Larm om gammal historik har kommit tillbaka
+        if: always()
+        env:
+          RENSAD_ROT: fe8fb6b023e6a9dd7d04b24ad56c5b902dfd46ea
+        run: |
+          git fetch -q --unshallow origin main 2>/dev/null || git fetch -q origin main
+          rotter=$(git rev-list --max-parents=0 origin/main | tr '\n' ' ' | sed 's/ $//')
+          if [ "$rotter" != "$RENSAD_ROT" ]; then echo "GAMMAL HISTORIK PÅ MAIN: startpunkten är inte den rensade ($rotter)"; exit 1; fi
+          grans=$(git log -1 --format=%at "$RENSAD_ROT")
+          gamla=$(git log --format='%at %h' origin/main | awk -v g="$grans" '$1 < g {print $2}' | tr '\n' ' ')
+          if [ -n "$gamla" ]; then echo "GAMMAL HISTORIK PÅ MAIN: commits skrivna före rensningen: $gamla"; exit 1; fi
+          echo "Historiken börjar i den rensade startpunkten ($(git rev-list --count origin/main) commits)."
+
   # Körs bara när steget "Behöver morgondagens priser väntas in?" svarat ja, i praktiken efter körningen kl. 13:05.
   # Försöker på fasta klockslag 13:09–13:45 tills alla fyra elområden finns, och publicerar då bara pris.js.
   # Jobbet kan aldrig göra körningen röd: går något fel här tar nästa timkörning över, precis som förut.
