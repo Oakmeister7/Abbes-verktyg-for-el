@@ -164,6 +164,9 @@ jobs:
           done
           if [ -n "$fel" ]; then echo "OLÅST PÅ MAIN:$fel"; exit 1; fi
           echo "Alla .js-filer i roten är låsta."
+          # Källsidornas text (veckoanalysens underlag) hör bara hemma i det privata förrådet.
+          if git ls-tree -r --name-only origin/main | grep -q '^kallor/'; then echo "KÄLLTEXTER PÅ MAIN: mappen kallor/ får aldrig ligga i det publika förrådet"; exit 1; fi
+          echo "Inga källtexter i det publika förrådet."
 
       # Larm 2. Historiken rensades 29 nov 2026 och börjar sedan dess i en enda commit (RENSAD_ROT). Äldre versioner
       # innehöll läsbara data. Steget gör körningen röd om gammal historik har kommit tillbaka till main: en annan
