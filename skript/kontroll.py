@@ -3,6 +3,10 @@
 
 Skriver bara till körloggen och ändrar ingenting i repot (workflow:n committar inte).
 Oberoende prisdata (Energy-Charts) skrivs aldrig ut – bara skillnaden mot våra värden.
+
+Går automatiskt en gång per dygn (kontroll.yml). Sist skrivs raden KO DOMSLUT:
+  KONTROLL_LAGE=provdrift (standard)  körningen blir aldrig röd av en avvikelse, domslutet loggas bara
+  KONTROLL_LAGE=skarpt                en avvikelse av klassen "hard" gör körningen röd (GitHub mejlar då)
 """
 import copy, json, os, subprocess, sys, traceback, urllib.request
 from datetime import datetime, timedelta, timezone
@@ -21,6 +25,33 @@ TYSTA = {"UMM-RA-KARN", "UMM-RA-LEDNING", "UMM-FIL-OVRIGT", "NYHET", "STATUS-RA"
 RENSA = {"mw", "karnkraft_senaste_mw", "rubrik", "lank", "anm", "spot", "magasin", "url", "stdout", "stderr", "enhet", "typer"}
 ANTAL = {"ra", "fil", "nya_eller_andrade", "borta", "nya", "andrade"}
 _tysta = {}
+
+# ───────────────────────── DOMSLUT ─────────────────────────
+# Varje kontroll antecknar det som inte stämmer. Tre klasser:
+#   hard    = datafilen i repot stämmer inte med källan, den godkänns inte av den skarpa kontrollen, eller en del har kraschat.
+#             Det enda som gör körningen röd i skarpt läge.
+#   glapp   = skillnad som kan ha en ofarlig förklaring: källan har uppdaterats mellan timkörningen och kontrollen, eller
+#             två källor avrundar olika. Bedöms under provdriften innan något av det får larma.
+#   kallfel = en källa svarade inte när kontrollen frågade. Säger ingenting om våra filer.
+# En anteckning har bara klass, kod och plats (dag, elområde, fältnamn, antal) – aldrig själva uppgifterna.
+LAGE = "skarpt" if os.environ.get("KONTROLL_LAGE", "provdrift") == "skarpt" else "provdrift"
+LARMA = {"hard"}
+_anm = []
+
+
+def anteckna(klass, kod, plats=""):
+    _anm.append({"klass": klass, "kod": kod, "plats": str(plats)[:90]})
+
+
+def domslut(anm, lage):
+    """Anteckningarna in, domslut och avslutskod ut. Ren funktion: provas i helkontrollen (sim_kontroll.py)."""
+    antal = {"hard": 0, "glapp": 0, "kallfel": 0}
+    for a in anm:
+        antal[a["klass"]] = antal.get(a["klass"], 0) + 1
+    larm = [a for a in anm if a["klass"] in LARMA]
+    utfall = "AVVIKELSE" if larm else ("LIKA MED ANMÄRKNING" if anm else "LIKA")
+    kod = 1 if (larm and lage == "skarpt") else 0
+    return {"lage": lage, "utfall": utfall, "antal": antal, "korningen_blir_rod": kod == 1, "anteckningar": anm[:80], "fler_anteckningar": max(0, len(anm) - 80)}, kod
 
 
 def rensa(x):
@@ -68,6 +99,9 @@ def kontroll_statusregler():
             r[fil] = f(las_js(fil)) or "godkänd"
         except Exception as e:  # noqa: BLE001
             r[fil] = "KRASCH %s: %s" % (type(e).__name__, e)
+    for fil, svar in r.items():
+        if svar != "godkänd":
+            anteckna("hard", "STATUSREGEL", fil)
     ut("STATUSREGLER", r)
 
 
@@ -85,6 +119,7 @@ def kontroll_pris():
                 poster = pris.hamta(dag, o)
             except Exception as e:  # noqa: BLE001
                 rad["fel"] = "%s: %s" % (type(e).__name__, e)
+                anteckna("kallfel", "PRIS-KALLA", "%s %s" % (dag.isoformat(), o))
                 ut("PRIS", rad)
                 continue
             if poster is None:
@@ -116,9 +151,14 @@ def kontroll_pris():
                 rad["skarp_kontroll"] = "godkänd"
             except ValueError as e:
                 rad["skarp_kontroll"] = "UNDERKÄND: %s" % e
+                anteckna("hard", "PRIS-SKARP-KONTROLL", "%s %s" % (dag.isoformat(), o))
             L = lagrat["dagar"].get(dag.isoformat(), {}).get(o)
             if not L:
                 rad["lagrat"] = "saknas i pris.js"
+                # Källan har dygnet men filen har det inte: oftast morgondagens priser som kommit efter senaste timkörningen.
+                # Dygn som är äldre än filen sparar (gårdagen kan ha rensats) räknas inte.
+                if dag.isoformat() >= min(lagrat["dagar"] or [dag.isoformat()]):
+                    anteckna("glapp", "PRIS-SAKNAS-I-FILEN", "%s %s" % (dag.isoformat(), o))
             else:
                 j = {"n": L.get("n") == len(poster),
                      "eur_mwh": abs(L["eur_mwh"] - rad["medel_eur_mwh"]) < 0.006,
@@ -134,6 +174,9 @@ def kontroll_pris():
                 else:
                     j["kvart"] = "sparas inte för den dagen"
                 rad["lagrat_stammer"] = j
+                olika = [k for k in ("n", "eur_mwh", "ore_kwh", "min", "max", "exr", "kvart_antal") if j.get(k) is False] + (["kvart"] if j.get("kvart_antal_avvikande") else [])
+                if olika:
+                    anteckna("hard", "PRIS-SKILJER", "%s %s: %s" % (dag.isoformat(), o, ",".join(olika)))
                 rad["lagrat_varden"] = {x: L.get(x) for x in ("eur_mwh", "ore_kwh", "min_ore", "max_ore", "n")}
             ut("PRIS", rad)
 
@@ -166,8 +209,11 @@ def kontroll_pris():
                 rad[dag.isoformat()] = {"jamforda_kvartar": len(avv), "saknas_hos_ec": saknas,
                                         "max_avv_eur_mwh": round(max(avv), 4) if avv else None,
                                         "antal_over_0.011": sum(1 for x in avv if x > 0.011)}
+                if rad[dag.isoformat()]["antal_over_0.011"]:
+                    anteckna("glapp", "PRIS-OBEROENDE-KALLA", "%s %s: %d kvartar" % (dag.isoformat(), o, rad[dag.isoformat()]["antal_over_0.011"]))
         except Exception as e:  # noqa: BLE001
             rad["fel"] = "%s: %s" % (type(e).__name__, str(e)[:150])
+            anteckna("kallfel", "ENERGY-CHARTS", o)
         ut("PRIS-OBEROENDE", rad)
 
     # Växelkurs: två oberoende källor för EUR/SEK.
@@ -198,6 +244,8 @@ def kontroll_umm():
         umm.main()
     except SystemExit as e:
         ut("UMM", {"skriptet_avslutade_med": e.code})
+        if e.code not in (0, None):
+            anteckna("kallfel", "UMM-SKRIPT", "avslutskod %s" % e.code)
     ny = las_js("umm.js")
     nu = datetime.now(timezone.utc)
 
@@ -205,6 +253,8 @@ def kontroll_umm():
         return {(x["id"], x.get("version"), x.get("anlaggning") or x.get("ledning") or "", json.dumps(x.get("perioder") or [x.get("start"), x.get("stopp")], sort_keys=True))
                 for grupp in ("produktion", "overforing", "ovrigt") for x in d.get(grupp, [])}
     a, b = nyckel(gammal), nyckel(ny)
+    if a != b:
+        anteckna("glapp", "UMM-ANDRAT-SEDAN-FILEN", "%d bara i filen, %d bara nu" % (len(a - b), len(b - a)))
     ut("UMM", {"fil_hamtat": gammal.get("hamtat"), "nu_hamtat": ny.get("hamtat"), "ra_meddelanden": len(ra), "total_enligt_api": ny.get("total"),
                "poster_i_fil": len(a), "poster_nu": len(b), "bara_i_fil": len(a - b), "bara_nu": len(b - a),
                "nya_eller_andrade": sorted(x[2] for x in (b - a))[:12], "borta": sorted(x[2] for x in (a - b))[:12]})
@@ -239,6 +289,8 @@ def kontroll_umm():
             s, e = umm.iso(p["start"]), umm.iso(p["stopp"])
             if s <= nu < e:
                 filkarn.append({"enhet": x.get("enhet"), "ej_tillg": p.get("ej_tillg"), "start": p["start"], "stopp": p["stopp"], "version": x.get("version")})
+    if sorted((r["enhet"], r["ej_tillg"], r["start"], r["stopp"]) for r in rakarn) != sorted((r["enhet"], r["ej_tillg"], r["start"], r["stopp"]) for r in filkarn):
+        anteckna("hard", "UMM-KARNKRAFT-TOLKAS-OLIKA", "%d ur rådata, %d i filen" % (len(rakarn), len(filkarn)))
     ut("UMM-JAMFOR-KARN", {"ra": sorted((r["enhet"], r["ej_tillg"], r["start"], r["stopp"]) for r in rakarn),
                            "fil": sorted((r["enhet"], r["ej_tillg"], r["start"], r["stopp"]) for r in filkarn),
                            "lika": sorted((r["enhet"], r["ej_tillg"], r["start"], r["stopp"]) for r in rakarn) == sorted((r["enhet"], r["ej_tillg"], r["start"], r["stopp"]) for r in filkarn)})
@@ -270,6 +322,10 @@ def kor_och_jamfor(fil, skript, strunta=("hamtat",)):
 
 def kontroll_ei():
     g, n, lika, r = kor_och_jamfor("ei.js", "ei.py")
+    if r.returncode != 0:
+        anteckna("kallfel", "EI-SKRIPT", "avslutskod %s" % r.returncode)
+    elif not lika:
+        anteckna("glapp", "EI-ANDRAT-SEDAN-FILEN", "vecka i filen %s, nu %s" % (g.get("vecka"), n.get("vecka")))
     ut("EI", {"exit": r.returncode, "fil_lika_med_ny_hamtning": lika, "vecka": n.get("vecka"), "publicerad": n.get("publicerad"), "spot": n.get("spot"),
               "magasin": n.get("magasin"), "url": n.get("url"), "stdout": r.stdout.strip()[-300:], "stderr": r.stderr.strip()[-300:]})
     if not lika:
@@ -280,6 +336,8 @@ def kontroll_nyheter():
     g = las_js("nyheter.js")
     r = subprocess.run([sys.executable, os.path.join("skript", "nyheter.py")], capture_output=True, text=True, timeout=600, cwd=ROT)
     n = las_js("nyheter.js")
+    if r.returncode != 0:
+        anteckna("kallfel", "NYHETER-SKRIPT", "avslutskod %s" % r.returncode)
     gi, ni = {p["id"]: p for p in g["poster"]}, {p["id"]: p for p in n["poster"]}
     andrade = [i for i in gi if i in ni and any(gi[i].get(k) != ni[i].get(k) for k in ("rubrik", "lank", "tid", "kat", "poang"))]
     ut("NYHETER", {"exit": r.returncode, "fil_hamtat": g.get("hamtat"), "poster_fil": len(gi), "poster_nu": len(ni), "nya": [ni[i]["rubrik"][:70] for i in ni if i not in gi],
@@ -293,6 +351,8 @@ def kontroll_status():
     g = las_js("status.js")
     r = subprocess.run([sys.executable, os.path.join("skript", "status.py")], capture_output=True, text=True, timeout=300, cwd=ROT)
     n = las_js("status.js")
+    if r.returncode != 0:
+        anteckna("kallfel", "STATUS-SKRIPT", "avslutskod %s" % r.returncode)
     ut("STATUS", {"exit": r.returncode, "fil": g.get("karnkraft_faktisk"), "nu": n.get("karnkraft_faktisk"), "kallor_nu": {k: (v["ok"], v["fel"]) for k, v in n["kallor"].items()},
                   "korning_fil": g.get("korning"), "korning_nu": n.get("korning"), "stdout": r.stdout.strip()[-300:], "stderr": r.stderr.strip()[-200:]})
     try:
@@ -314,4 +374,8 @@ if __name__ == "__main__":
             f()
         except Exception:  # noqa: BLE001
             ut("FEL", {"del": f.__name__, "sparning": traceback.format_exc()[-700:]})
+            anteckna("hard", "KRASCH", f.__name__)
+    dom, kod = domslut(_anm, LAGE)
+    ut("DOMSLUT", dom)
     ut("SLUT", {})
+    sys.exit(kod)

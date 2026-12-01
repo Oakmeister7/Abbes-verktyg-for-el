@@ -1,7 +1,12 @@
 name: Kontroll av datainläsning (skriver inget)
 
+# Går automatiskt en gång per dygn, 13:40 UTC (14:40 svensk vintertid, 15:40 sommartid): efter att morgondagens priser
+# kommit och timkörningen hunnit hämta dem. GitHub kan fördröja schemalagda körningar; det spelar ingen roll här.
+# Går också att starta för hand. Körningen läser bara: ingenting skrivs tillbaka till förrådet.
 on:
   workflow_dispatch:
+  schedule:
+    - cron: "40 13 * * *"
 
 permissions:
   contents: read
@@ -28,5 +33,10 @@ jobs:
         env:
           STATNYCKEL: ${{ secrets.STATNYCKEL }}
         run: node skript/las.js upp
+      # PROVDRIFT (från 1 dec 2026): körningen blir aldrig röd av en avvikelse. Domslutet står sist i loggen (raden KO DOMSLUT).
+      # Byts till "skarpt" först efter att provveckans utfall lästs och Abbe sagt ja: då gör en avvikelse av klassen
+      # "hard" körningen röd, och GitHub mejlar.
       - name: Hämta varje källa på nytt och jämför med filerna i repot
+        env:
+          KONTROLL_LAGE: provdrift
         run: python3 skript/kontroll.py
