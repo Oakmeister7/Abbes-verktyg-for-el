@@ -203,3 +203,30 @@ jobs:
           VANTA_PROV: ${{ github.event.inputs.prova_vanta }}
           STATNYCKEL: ${{ secrets.STATNYCKEL }}
         run: python3 skript/vanta_pris.py
+
+  # Den dagliga kontrollen (kontroll.yml) startas härifrån. GitHubs eget schema i förrådet tappar de flesta körningar
+  # (30 nov–2 dec: 5 av 72 för timkörningens reservschema; kontroll.yml gick aldrig av sig själv). Facit: test/kontroll-3dec/FACIT.md
+  # i det privata förrådet. Första timkörningen från kl. 14 UTC som ser att kontrollen inte har gått i dag (UTC) startar den.
+  # Jobbet rör ingen fil, har bara behörigheten actions: write och kan aldrig göra timkörningen röd.
+  starta_kontroll:
+    name: Starta dagliga kontrollen (en gång per dygn)
+    needs: uppdatera
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    continue-on-error: true
+    permissions:
+      actions: write
+    steps:
+      - name: Starta kontroll.yml om den inte har gått i dag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          timme=$(date -u +%H)
+          idag=$(date -u +%Y-%m-%d)
+          if [ "$timme" -lt 14 ]; then echo "Före 14 UTC – ingen start."; exit 0; fi
+          antal=$(gh run list --workflow kontroll.yml --created ">=$idag" --limit 20 --json databaseId --jq 'length')
+          if [ "$antal" != "0" ]; then echo "Kontrollen har redan körts i dag ($antal) – ingen start."; exit 0; fi
+          gh workflow run kontroll.yml --ref main
+          echo "Kontrollen startad."
