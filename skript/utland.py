@@ -7,21 +7,24 @@ Facit: test/utland-6dec/FACIT.md i det privata förrådet.
 Skriver window.UTLAND = { hamtat, kalla, zoner: { "DE-LU": { licens, dagar: { "ÅÅÅÅ-MM-DD": { eur_mwh, n } } }, … } }
 
 Regler:
-  * Bara zoner vars license_info börjar med "CC BY 4.0" sparas. Allt annat kastas direkt och skrivs aldrig
-    till någon fil (Abbe 6 dec: "Ta bara de som är 100% legalt att visa"). Licensen kontrolleras vid varje
-    hämtning – blir en zon ofri försvinner den.
-  * Pris = dygnsmedel av dygnets kvartar i svensk tid (00:00–24:00), EUR/MWh. Minst 92 kvartar, annars ingen dag.
+  * Bara zoner vars license_info börjar med "CC BY 4.0" och anger en rättighetshavare (text efter "from ") sparas.
+    Allt annat kastas direkt och skrivs aldrig till någon fil (Abbe 6 dec: "Ta bara de som är 100% legalt att visa",
+    facit V3-3). Licensen kontrolleras vid varje hämtning – blir en zon ofri försvinner den.
+  * Pris = dygnsmedel av dygnets kvartar i svensk tid (00:00–24:00), EUR/MWh. Alla dygnets kvartar måste finnas
+    (96, eller 92/100 vid omställning), annars ingen dag (V3-2). −0,00 skrivs som 0.0 (V3-6).
   * Bara i dag och i morgon sparas. Äldre dagar rensas.
   * Hämtar bara när det behövs (hämtvillkoret B1–B3 i facit v2, se behover()).
     Högst ett varv per körning, zonerna i fast ordning, minst 31 s mellan anropen (källans gräns: 2 per minut).
     Vid 429 väntas max(Retry-After, pausen), högst tre försök per zon; tredje 429 eller Retry-After över 120 s avbryter varvet.
     Tidsgränsen för hela varvet (TIDSGRANS_S, 330 s) går före: skulle nästa anrop eller väntan passera den avbryts varvet,
-    också före ett tredje 429-försök (timkörningen får aldrig tappa annan data).
+    också före ett tredje 429-försök (timkörningen får aldrig tappa annan data). Saknas Retry-After eller är den inte
+    ett heltal räknas den som 60 s (V3-4).
   * Svarar ingen zon (eller görs inga anrop) rörs filen inte alls. Annars skrivs den, med tomt "zoner" om alla var ofria.
   * En zon som inte gick att hämta behåller det den hade. Inga priser skrivs i loggen (den är publik).
 
 Miljövariabler (för prov): UTLAND_BAS (bas-URL), UTLAND_NU (ISO-tid i stället för klockan),
 UTLAND_PAUS (sekunder mellan anropen, förval 31). Läser och skriver utland.js i arbetsmappen.
+Till status.py (V3-5): finns GITHUB_OUTPUT skrivs raden varv=ja när ett varv börjar och varv=nej när inget behövs.
 """
 import json, math, os, sys, time, urllib.error, urllib.parse, urllib.request
 from datetime import datetime, time as klockslag, timedelta, timezone
@@ -32,7 +35,6 @@ KALLA = "Energy-Charts.info (Fraunhofer ISE)"
 # Ordningen är tabellens ordning (facit U1): kabel till SE4, sedan kabel till SE3.
 ZONER = ["DE-LU", "PL", "DK2", "LT", "DK1", "NO1", "FI"]
 FRI = "CC BY 4.0"
-MIN_KVARTAR = 92
 KVART_S = 900
 SE = ZoneInfo("Europe/Stockholm")
 GRANS_MORGON = klockslag(12, 45)
@@ -54,9 +56,24 @@ def svensk_midnatt(dag):
     return datetime.combine(dag, klockslag.min, SE)
 
 
-def giltig_dag(post):
+def kvartar_i_dygn(dag):
+    """96 vanliga dygn, 92 natten till sommartid, 100 natten till vintertid (svensk tid)."""
+    # Via UTC: subtraktion i samma tidszon räknar väggklocka och skulle ge 96 också vid omställning.
+    return int((svensk_midnatt(dag + timedelta(days=1)).astimezone(timezone.utc) - svensk_midnatt(dag).astimezone(timezone.utc)).total_seconds()) // KVART_S
+
+
+def fri(licens):
+    """CC BY 4.0 och en rättighetshavare efter "from " (V3-3)."""
+    return isinstance(licens, str) and licens.startswith(FRI) and "from " in licens and licens.split("from ", 1)[1].strip() != ""
+
+
+def giltig_dag(post, k):
+    try:
+        dag = datetime.strptime(k, "%Y-%m-%d").date()
+    except (TypeError, ValueError):
+        return False
     return isinstance(post, dict) and ar_tal(post.get("eur_mwh")) and isinstance(post.get("n"), int) \
-        and not isinstance(post.get("n"), bool) and post["n"] >= MIN_KVARTAR
+        and not isinstance(post.get("n"), bool) and post["n"] == kvartar_i_dygn(dag)
 
 
 def las_gammal(dagar_kvar):
@@ -75,10 +92,10 @@ def las_gammal(dagar_kvar):
     zd = d.get("zoner") if isinstance(d.get("zoner"), dict) else {}
     for z in ZONER:
         x = zd.get(z)
-        if not isinstance(x, dict) or not isinstance(x.get("licens"), str) or not x["licens"].startswith(FRI):
+        if not isinstance(x, dict) or not fri(x.get("licens")):
             continue
         dagar = {k: {"eur_mwh": v["eur_mwh"], "n": v["n"]} for k, v in (x.get("dagar") or {}).items()
-                 if k in dagar_kvar and giltig_dag(v)} if isinstance(x.get("dagar"), dict) else {}
+                 if k in dagar_kvar and giltig_dag(v, k)} if isinstance(x.get("dagar"), dict) else {}
         zoner[z] = {"licens": x["licens"], "dagar": dagar}
     hamtat = d.get("hamtat") if isinstance(d.get("hamtat"), str) else None
     return hamtat, zoner
@@ -118,12 +135,12 @@ def hamta(bas, zon, start, slut):
 
 
 def tolka(svar, dagar):
-    """Returnerar (licens, {dag: {eur_mwh, n}}) med bara dagar som har minst 92 kvartar. Kastar ValueError vid fel form."""
+    """Returnerar (licens, {dag: {eur_mwh, n}}) med bara hela dygn. Kastar ValueError vid fel form. Ofri licens: (licens, None)."""
     if not isinstance(svar, dict):
         raise ValueError("svaret är inte ett objekt")
     licens = svar.get("license_info")
     licens = licens if isinstance(licens, str) else ""
-    if not licens.startswith(FRI):
+    if not fri(licens):
         return licens, None
     if str(svar.get("unit", "")).replace(" ", "").lower() != "eur/mwh":
         raise ValueError("oväntad enhet")
@@ -141,8 +158,9 @@ def tolka(svar, dagar):
             ts = int(ts)
             if a <= ts < b and (ts - a) % KVART_S == 0:
                 kvart[ts] = p
-        if len(kvart) >= MIN_KVARTAR:
-            ut[dag.isoformat()] = {"eur_mwh": round(sum(kvart.values()) / len(kvart), 2), "n": len(kvart)}
+        if len(kvart) == kvartar_i_dygn(dag):
+            # + 0.0 gör −0.0 till 0.0 (V3-6)
+            ut[dag.isoformat()] = {"eur_mwh": round(sum(kvart.values()) / len(kvart), 2) + 0.0, "n": len(kvart)}
     return licens, ut
 
 
@@ -163,6 +181,9 @@ def main():
     behov = behover(zoner, gammal_hamtat, nu_se)
 
     hamtat, fel, svarade = gammal_hamtat, [], 0
+    if os.environ.get("GITHUB_OUTPUT"):
+        with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
+            f.write("varv=%s\n" % ("ja" if behov else "nej"))
     if not behov:
         print("Dagens%s priser finns redan – ingen hämtning." % (" och morgondagens" if nu_se.time() >= GRANS_MORGON else ""))
     else:
@@ -212,7 +233,7 @@ def main():
             svarade += 1
             if dagar is None:
                 zoner.pop(z, None)
-                print(f"{z}: licensen är inte CC BY 4.0 – zonen sparas inte och visas inte.")
+                print(f"{z}: licensen är inte CC BY 4.0 med angiven rättighetshavare – zonen sparas inte och visas inte.")
                 continue
             gamla_dagar = zoner.get(z, {}).get("dagar", {})
             ny = {k: dagar.get(k) or gamla_dagar.get(k) for k in sorted(kvar) if dagar.get(k) or gamla_dagar.get(k)}

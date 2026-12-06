@@ -308,19 +308,27 @@ def main():
         kallor["produktion"] = {"namn": NAMN["produktion"], "ok": False, "senast_ok": gk.get("produktion", {}).get("senast_ok"), "fel": str(e)[:120]}
         fel.append("produktion")
     # Sidokälla: läggs aldrig i "fel", så timkörningen blir aldrig röd av den.
-    orsak = "" if os.environ.get("UTFALL_UTLAND", "success") == "success" else "hämtningen misslyckades"
-    if os.path.exists(os.path.join(ROT, "utland.js")):
-        try:
-            brist = kontroll_utland(las_js("utland.js"))
-        except Exception as e:  # noqa: BLE001
-            brist = f"går inte att läsa ({type(e).__name__})"
-        if brist:
-            print(f"VARNING: utland.js underkänd ({brist}) – återställer senast publicerade version.", file=sys.stderr)
-            aterstall("utland.js")
-            orsak = f"ny data underkändes ({brist})"
-    elif not orsak:
-        orsak = "filen finns inte"
-    kallor["utland"] = {"namn": NAMN["utland"], "ok": not orsak, "senast_ok": nu if not orsak else gk.get("utland", {}).get("senast_ok"), "fel": orsak}
+    # V3-5: utland.py skriver varv=ja/nej till GITHUB_OUTPUT; yml skickar det hit som UTLAND_VARV. Inget varv = förra statusen står kvar.
+    if os.environ.get("UTLAND_VARV") == "nej" and isinstance(gk.get("utland"), dict):
+        kallor["utland"] = gk["utland"]
+    else:
+        orsak, hamtat_ut = "" if os.environ.get("UTFALL_UTLAND", "success") == "success" else "hämtningen misslyckades", None
+        if os.path.exists(os.path.join(ROT, "utland.js")):
+            try:
+                du = las_js("utland.js")
+                brist = kontroll_utland(du)
+            except Exception as e:  # noqa: BLE001
+                brist = f"går inte att läsa ({type(e).__name__})"
+            if brist:
+                print(f"VARNING: utland.js underkänd ({brist}) – återställer senast publicerade version.", file=sys.stderr)
+                aterstall("utland.js")
+                orsak = f"ny data underkändes ({brist})"
+            else:
+                hamtat_ut = du["hamtat"]
+        elif not orsak:
+            orsak = "filen finns inte"
+        # senast_ok = tiden för senaste varv där minst en zon svarade (UTLAND.hamtat), inte körningens tid (V3-5).
+        kallor["utland"] = {"namn": NAMN["utland"], "ok": not orsak, "senast_ok": hamtat_ut or gk.get("utland", {}).get("senast_ok"), "fel": orsak}
     data = {"korning": nu, "kallor": kallor, "karnkraft_faktisk": faktisk}
     with open(UT, "w", encoding="utf-8") as f:
         f.write("/* Skrivs automatiskt av skript/status.py vid varje körning – ändra inte för hand. */\nwindow.DATASTATUS = "

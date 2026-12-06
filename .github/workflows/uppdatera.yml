@@ -94,7 +94,7 @@ jobs:
       - name: Priser i grannländerna (utland.js)
         id: utland
         continue-on-error: true
-        timeout-minutes: 8
+        timeout-minutes: 7
         run: python3 skript/utland.py
 
       # Rubriker till "El nyhetsflöde". Faller den behålls förra filen – övriga data påverkas inte.
@@ -111,6 +111,7 @@ jobs:
           UTFALL_EI: ${{ steps.ei.outcome }}
           UTFALL_PRIS: ${{ steps.pris.outcome }}
           UTFALL_UTLAND: ${{ steps.utland.outcome }}
+          UTLAND_VARV: ${{ steps.utland.outputs.varv }}
         run: python3 skript/status.py
 
       # Källan lägger ut morgondagens priser strax efter 13:00, ofta någon minut efter att den här körningen läst.
@@ -164,7 +165,8 @@ jobs:
             cp /tmp/ny/*.js .
             # Sista spärren: en olåst datafil får aldrig publiceras.
             node skript/las.js kontroll
-            node skript/las.js kontroll utland.js
+            # utland.js får aldrig stoppa övrig data: faller kontrollen läggs den publicerade tillbaka (eller filen utelämnas).
+            if [ -f utland.js ] && ! node skript/las.js kontroll utland.js; then git checkout -- utland.js 2>/dev/null || rm -f utland.js; fi
             git add umm.js ei.js pris.js status.js nyheter.js nyheter-arkiv.js 2>/dev/null || true
             # utland.js för sig: finns den inte än (före första hämtningen) får raden ovan inte sluta lägga till de andra.
             if [ -f utland.js ]; then git add utland.js; fi
