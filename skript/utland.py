@@ -1,0 +1,252 @@
+#!/usr/bin/env python3
+"""Hämtar dagens och morgondagens spotpris i grannländerna och skriver utland.js.
+
+Källa: Energy-Charts.info (Fraunhofer ISE), /price – ingen nyckel. Körs av GitHub Actions
+(.github/workflows/uppdatera.yml) efter prishämtningen, i ett eget steg som aldrig kan fälla körningen.
+Facit: test/utland-6dec/FACIT.md i det privata förrådet.
+Skriver window.UTLAND = { hamtat, kalla, zoner: { "DE-LU": { licens, dagar: { "ÅÅÅÅ-MM-DD": { eur_mwh, n } } }, … } }
+
+Regler:
+  * Bara zoner vars license_info börjar med "CC BY 4.0" sparas. Allt annat kastas direkt och skrivs aldrig
+    till någon fil (Abbe 6 dec: "Ta bara de som är 100% legalt att visa"). Licensen kontrolleras vid varje
+    hämtning – blir en zon ofri försvinner den.
+  * Pris = dygnsmedel av dygnets kvartar i svensk tid (00:00–24:00), EUR/MWh. Minst 92 kvartar, annars ingen dag.
+  * Bara i dag och i morgon sparas. Äldre dagar rensas.
+  * Hämtar bara när det behövs (hämtvillkoret B1–B3 i facit v2, se behover()).
+    Högst ett varv per körning, zonerna i fast ordning, minst 31 s mellan anropen (källans gräns: 2 per minut).
+    Vid 429 väntas max(Retry-After, pausen), högst tre försök per zon; tredje 429 eller Retry-After över 120 s avbryter varvet.
+    Tidsgränsen för hela varvet (TIDSGRANS_S, 330 s) går före: skulle nästa anrop eller väntan passera den avbryts varvet,
+    också före ett tredje 429-försök (timkörningen får aldrig tappa annan data).
+  * Svarar ingen zon (eller görs inga anrop) rörs filen inte alls. Annars skrivs den, med tomt "zoner" om alla var ofria.
+  * En zon som inte gick att hämta behåller det den hade. Inga priser skrivs i loggen (den är publik).
+
+Miljövariabler (för prov): UTLAND_BAS (bas-URL), UTLAND_NU (ISO-tid i stället för klockan),
+UTLAND_PAUS (sekunder mellan anropen, förval 31). Läser och skriver utland.js i arbetsmappen.
+"""
+import json, math, os, sys, time, urllib.error, urllib.parse, urllib.request
+from datetime import datetime, time as klockslag, timedelta, timezone
+from zoneinfo import ZoneInfo
+
+UT = "utland.js"
+KALLA = "Energy-Charts.info (Fraunhofer ISE)"
+# Ordningen är tabellens ordning (facit U1): kabel till SE4, sedan kabel till SE3.
+ZONER = ["DE-LU", "PL", "DK2", "LT", "DK1", "NO1", "FI"]
+FRI = "CC BY 4.0"
+MIN_KVARTAR = 92
+KVART_S = 900
+SE = ZoneInfo("Europe/Stockholm")
+GRANS_MORGON = klockslag(12, 45)
+TIMEOUT_S = 30
+MAX_VANTA_429 = 120     # längre Retry-After än så: varvet avbryts, nästa körning försöker igen
+TIDSGRANS_S = 330       # hela varvet får ta högst så här lång tid – timkörningens övriga data får aldrig vänta för länge
+UA = "abbes-verktyg-for-el (GitHub Actions, grannlandspriser, hogst 1 varv/timme)"
+
+
+class ForMangaAnrop(Exception):
+    pass
+
+
+def ar_tal(x):
+    return isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x)
+
+
+def svensk_midnatt(dag):
+    return datetime.combine(dag, klockslag.min, SE)
+
+
+def giltig_dag(post):
+    return isinstance(post, dict) and ar_tal(post.get("eur_mwh")) and isinstance(post.get("n"), int) \
+        and not isinstance(post.get("n"), bool) and post["n"] >= MIN_KVARTAR
+
+
+def las_gammal(dagar_kvar):
+    """Förra körningens fil (okrypterad). Bara giltiga, fria zoner och dagar som ska vara kvar tas med."""
+    if not os.path.exists(UT):
+        return None, {}
+    try:
+        t = open(UT, encoding="utf-8").read()
+        d = json.loads(t[t.index("{", t.index("window.UTLAND")):t.rindex("}") + 1])
+    except Exception as e:  # noqa: BLE001
+        print(f"VARNING: {UT} går inte att läsa ({type(e).__name__}) – börjar från tomt.", file=sys.stderr)
+        return None, {}
+    if not isinstance(d, dict):
+        return None, {}
+    zoner = {}
+    zd = d.get("zoner") if isinstance(d.get("zoner"), dict) else {}
+    for z in ZONER:
+        x = zd.get(z)
+        if not isinstance(x, dict) or not isinstance(x.get("licens"), str) or not x["licens"].startswith(FRI):
+            continue
+        dagar = {k: {"eur_mwh": v["eur_mwh"], "n": v["n"]} for k, v in (x.get("dagar") or {}).items()
+                 if k in dagar_kvar and giltig_dag(v)} if isinstance(x.get("dagar"), dict) else {}
+        zoner[z] = {"licens": x["licens"], "dagar": dagar}
+    hamtat = d.get("hamtat") if isinstance(d.get("hamtat"), str) else None
+    return hamtat, zoner
+
+
+def behover(zoner, hamtat, nu_se):
+    """Hämtvillkoret (facit v2, V2-3). B1: någon zon i filen saknar dagens dygn. B2: klockan är 12:45 eller senare och
+    någon zon saknar morgondagen. B3: inga zoner (fil saknas, oläslig eller tomt "zoner") – hämta bara om hamtat saknas,
+    är före dagens 00:00, eller klockan är 12:45 eller senare och hamtat är före dagens 12:45."""
+    idag = nu_se.date()
+    efter = nu_se.time() >= GRANS_MORGON
+    if zoner:
+        return any(idag.isoformat() not in z["dagar"] for z in zoner.values()) or \
+            (efter and any((idag + timedelta(days=1)).isoformat() not in z["dagar"] for z in zoner.values()))
+    try:
+        h = datetime.fromisoformat(hamtat.replace("Z", "+00:00"))
+        if h.tzinfo is None:
+            raise ValueError
+    except Exception:  # noqa: BLE001
+        return True
+    return h < svensk_midnatt(idag) or (efter and h < datetime.combine(idag, GRANS_MORGON, SE))
+
+
+def hamta(bas, zon, start, slut):
+    url = "%s/price?bzn=%s&start=%s&end=%s" % (bas.rstrip("/"), urllib.parse.quote(zon),
+                                               urllib.parse.quote(start.isoformat(timespec="minutes"), safe=""),
+                                               urllib.parse.quote(slut.isoformat(timespec="minutes"), safe=""))
+    req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=TIMEOUT_S) as r:
+            return json.loads(r.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        if e.code == 429:
+            ra = (e.headers.get("Retry-After") or "").strip() if e.headers else ""
+            raise ForMangaAnrop(int(ra) if ra.isdigit() else 60)
+        raise
+
+
+def tolka(svar, dagar):
+    """Returnerar (licens, {dag: {eur_mwh, n}}) med bara dagar som har minst 92 kvartar. Kastar ValueError vid fel form."""
+    if not isinstance(svar, dict):
+        raise ValueError("svaret är inte ett objekt")
+    licens = svar.get("license_info")
+    licens = licens if isinstance(licens, str) else ""
+    if not licens.startswith(FRI):
+        return licens, None
+    if str(svar.get("unit", "")).replace(" ", "").lower() != "eur/mwh":
+        raise ValueError("oväntad enhet")
+    tider, priser = svar.get("unix_seconds"), svar.get("price")
+    if not isinstance(tider, list) or not isinstance(priser, list) or len(tider) != len(priser):
+        raise ValueError("unix_seconds och price saknas eller är olika långa")
+    ut = {}
+    for dag in dagar:
+        a = int(svensk_midnatt(dag).timestamp())
+        b = int(svensk_midnatt(dag + timedelta(days=1)).timestamp())
+        kvart = {}
+        for ts, p in zip(tider, priser):
+            if not ar_tal(ts) or not ar_tal(p) or int(ts) != ts:
+                continue
+            ts = int(ts)
+            if a <= ts < b and (ts - a) % KVART_S == 0:
+                kvart[ts] = p
+        if len(kvart) >= MIN_KVARTAR:
+            ut[dag.isoformat()] = {"eur_mwh": round(sum(kvart.values()) / len(kvart), 2), "n": len(kvart)}
+    return licens, ut
+
+
+def main():
+    bas = os.environ.get("UTLAND_BAS") or "https://api.energy-charts.info"
+    paus = float(os.environ.get("UTLAND_PAUS") or 31)
+    nu_txt = os.environ.get("UTLAND_NU")
+    nu = datetime.fromisoformat(nu_txt.replace("Z", "+00:00")) if nu_txt else datetime.now(timezone.utc)
+    if nu.tzinfo is None:
+        nu = nu.replace(tzinfo=timezone.utc)
+    nu_se = nu.astimezone(SE)
+    idag = nu_se.date()
+    imorgon = idag + timedelta(days=1)
+    kvar = {idag.isoformat(), imorgon.isoformat()}
+
+    gammal_hamtat, gamla = las_gammal(kvar)
+    zoner = {z: {"licens": v["licens"], "dagar": dict(v["dagar"])} for z, v in gamla.items()}
+    behov = behover(zoner, gammal_hamtat, nu_se)
+
+    hamtat, fel, svarade = gammal_hamtat, [], 0
+    if not behov:
+        print("Dagens%s priser finns redan – ingen hämtning." % (" och morgondagens" if nu_se.time() >= GRANS_MORGON else ""))
+    else:
+        start, slut = svensk_midnatt(idag), svensk_midnatt(idag + timedelta(days=2))
+        t0, senast = time.monotonic(), None
+        avbrutet = False
+        for z in ZONER:
+            if avbrutet:
+                fel.append(z)
+                continue
+            vanta, forsok, svar = paus, 0, None
+            while True:
+                if senast is not None:
+                    kvarvarande = vanta - (time.monotonic() - senast)
+                    if time.monotonic() - t0 + max(0, kvarvarande) > TIDSGRANS_S:
+                        print(f"VARNING: tidsgränsen ({TIDSGRANS_S} s) nådd – resten av zonerna hämtas nästa körning.", file=sys.stderr)
+                        avbrutet = True
+                        break
+                    if kvarvarande > 0:
+                        time.sleep(kvarvarande)
+                try:
+                    svar = hamta(bas, z, start, slut)
+                    senast = time.monotonic()
+                    break
+                except ForMangaAnrop as e:
+                    senast = time.monotonic()
+                    forsok += 1
+                    if forsok >= 3 or e.args[0] > MAX_VANTA_429:
+                        print(f"VARNING: {z}: för många anrop (429, Retry-After {e.args[0]} s) – varvet avbryts.", file=sys.stderr)
+                        avbrutet = True
+                        break
+                    print(f"{z}: för många anrop (429) – väntar {max(e.args[0], paus):g} s enligt Retry-After.")
+                    vanta = max(e.args[0], paus)
+                except Exception as e:  # noqa: BLE001
+                    senast = time.monotonic()
+                    print(f"VARNING: {z} gick inte att hämta ({type(e).__name__}: {str(e)[:80]})", file=sys.stderr)
+                    break
+            if svar is None:
+                fel.append(z)
+                continue
+            try:
+                licens, dagar = tolka(svar, (idag, imorgon))
+            except ValueError as e:
+                print(f"VARNING: {z} underkänt: {e}", file=sys.stderr)
+                fel.append(z)
+                continue
+            svarade += 1
+            if dagar is None:
+                zoner.pop(z, None)
+                print(f"{z}: licensen är inte CC BY 4.0 – zonen sparas inte och visas inte.")
+                continue
+            gamla_dagar = zoner.get(z, {}).get("dagar", {})
+            ny = {k: dagar.get(k) or gamla_dagar.get(k) for k in sorted(kvar) if dagar.get(k) or gamla_dagar.get(k)}
+            if ny:
+                zoner[z] = {"licens": licens, "dagar": ny}
+            else:
+                zoner.pop(z, None)
+            print(f"{z}: fri licens · i dag {dagar[idag.isoformat()]['n'] if idag.isoformat() in dagar else 'saknas'}"
+                  f" · i morgon {dagar[imorgon.isoformat()]['n'] if imorgon.isoformat() in dagar else 'saknas'} kvartar")
+        if svarade:
+            hamtat = nu.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    ordnade = {z: zoner[z] for z in ZONER if z in zoner and zoner[z]["dagar"]}
+    if not svarade:
+        # V2-2: utan svar (inga anrop, eller alla föll) rörs filen inte alls – ingen rensning, ingen omskrivning.
+        print("Ingen zon har svarat – filen lämnas orörd.")
+    else:
+        data = {"hamtat": hamtat, "kalla": KALLA, "zoner": ordnade}
+        text = ("/* Skrivs automatiskt av skript/utland.py – ändra inte för hand. */\nwindow.UTLAND = "
+                + json.dumps(data, ensure_ascii=False, separators=(",", ":")) + ";\n")
+        try:
+            fore = open(UT, encoding="utf-8").read()
+        except OSError:
+            fore = None
+        if text == fore:
+            print("Oförändrat – skriver inte.")
+        else:
+            with open(UT, "w", encoding="utf-8") as f:
+                f.write(text)
+            print("Skrev utland.js:", ", ".join(f"{z} ({len(v['dagar'])} d)" for z, v in ordnade.items()) or "inga fria zoner")
+    if fel:
+        print("FEL: hämtningen misslyckades för " + ", ".join(fel) + " – det som fanns ligger kvar.", file=sys.stderr)
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

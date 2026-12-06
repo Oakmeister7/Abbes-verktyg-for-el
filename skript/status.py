@@ -6,8 +6,10 @@
 2. Hämtar faktisk kärnkraftsproduktion i Sverige (Energy-Charts.info, data från ENTSO-E, CC BY 4.0).
    Fliken använder den för att stämma av Nord Pools avbrottsmeddelanden mot en oberoende källa.
 3. Skriver window.DATASTATUS = { korning, kallor: { id: { namn, ok, senast_ok, fel } }, karnkraft_faktisk }.
+4. Priser i grannländerna (utland.js) är en sidokälla: kontrolleras och återställs som övriga, men läggs aldrig
+   i "fel" – timkörningen blir aldrig röd av den, och sidan larmar inte överst (facit utland-6dec U7, U8).
 
-Stegens utfall kommer via miljövariablerna UTFALL_UMM, UTFALL_EI, UTFALL_PRIS ("success"/"failure").
+Stegens utfall kommer via miljövariablerna UTFALL_UMM, UTFALL_EI, UTFALL_PRIS, UTFALL_UTLAND ("success"/"failure").
 """
 import json, math, os, re, subprocess, sys, time, urllib.request
 from datetime import date, datetime, time as klockslag, timedelta, timezone
@@ -16,7 +18,8 @@ from zoneinfo import ZoneInfo
 ROT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 UT = os.path.join(ROT, "status.js")
 NAMN = {"umm": "Nord Pool – driftmeddelanden", "ei": "Ei – Läget på elmarknaden",
-        "pris": "Spotpris – elprisetjustnu.se", "produktion": "Faktisk kärnkraftsproduktion – Energy-Charts"}
+        "pris": "Spotpris – elprisetjustnu.se", "produktion": "Faktisk kärnkraftsproduktion – Energy-Charts",
+        "utland": "Priser i grannländerna"}
 OMR = ["SE1", "SE2", "SE3", "SE4"]
 SE = ZoneInfo("Europe/Stockholm")
 UMM_MIN_TOTAL = 1000          # Nord Pools arkiv har tiotusentals meddelanden – nästan tomt svar = fel hos källan
@@ -198,6 +201,35 @@ def kontroll_pris(d):
     return None
 
 
+UTLAND_ZONER = ["DE-LU", "PL", "DK2", "LT", "DK1", "NO1", "FI"]
+
+
+def kontroll_utland(d):
+    """Samma regler som utland.py: bara fria zoner (CC BY 4.0), minst 92 kvartar, inga dagar längre fram än i morgon."""
+    if tid(d.get("hamtat")) is None:
+        return "hamtat går inte att tolka"
+    if tid(d["hamtat"]) > datetime.now(timezone.utc) + timedelta(hours=1):
+        return "hamtat ligger i framtiden"
+    zoner = d.get("zoner")
+    if not isinstance(zoner, dict):
+        return "zoner saknas"
+    imorgon = datetime.now(timezone.utc).astimezone(SE).date() + timedelta(days=1)
+    for z, x in zoner.items():
+        if z not in UTLAND_ZONER or not isinstance(x, dict):
+            return "okänd zon eller fel form"
+        if not isinstance(x.get("licens"), str) or not x["licens"].startswith("CC BY 4.0"):
+            return f"zon {z} utan fri licens"
+        if not isinstance(x.get("dagar"), dict):
+            return f"dagar saknas för {z}"
+        for k, v in x["dagar"].items():
+            dt = datum(k) if re.match(r"^\d{4}-\d\d-\d\d$", str(k)) else None
+            if dt is None or dt > imorgon:
+                return f"ogiltigt datum {z}"
+            if not isinstance(v, dict) or not tal(v.get("eur_mwh"), -1e6, 1e6) or not isinstance(v.get("n"), int) or isinstance(v.get("n"), bool) or v["n"] < 92:
+                return f"ogiltigt pris {z} {k}"
+    return None
+
+
 def aterstall(fil):
     """Tillbaka till senast publicerade version (eller bort, om filen aldrig publicerats)."""
     r = subprocess.run(["git", "-C", ROT, "checkout", "--", fil], capture_output=True)
@@ -275,6 +307,20 @@ def main():
         print(f"VARNING: faktisk kärnkraftsproduktion: {e}", file=sys.stderr)
         kallor["produktion"] = {"namn": NAMN["produktion"], "ok": False, "senast_ok": gk.get("produktion", {}).get("senast_ok"), "fel": str(e)[:120]}
         fel.append("produktion")
+    # Sidokälla: läggs aldrig i "fel", så timkörningen blir aldrig röd av den.
+    orsak = "" if os.environ.get("UTFALL_UTLAND", "success") == "success" else "hämtningen misslyckades"
+    if os.path.exists(os.path.join(ROT, "utland.js")):
+        try:
+            brist = kontroll_utland(las_js("utland.js"))
+        except Exception as e:  # noqa: BLE001
+            brist = f"går inte att läsa ({type(e).__name__})"
+        if brist:
+            print(f"VARNING: utland.js underkänd ({brist}) – återställer senast publicerade version.", file=sys.stderr)
+            aterstall("utland.js")
+            orsak = f"ny data underkändes ({brist})"
+    elif not orsak:
+        orsak = "filen finns inte"
+    kallor["utland"] = {"namn": NAMN["utland"], "ok": not orsak, "senast_ok": nu if not orsak else gk.get("utland", {}).get("senast_ok"), "fel": orsak}
     data = {"korning": nu, "kallor": kallor, "karnkraft_faktisk": faktisk}
     with open(UT, "w", encoding="utf-8") as f:
         f.write("/* Skrivs automatiskt av skript/status.py vid varje körning – ändra inte för hand. */\nwindow.DATASTATUS = "

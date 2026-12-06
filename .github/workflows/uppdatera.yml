@@ -57,6 +57,14 @@ jobs:
           STATNYCKEL: ${{ secrets.STATNYCKEL }}
         run: node skript/las.js upp
 
+      # Priser i grannländerna (utland.js) är en sidokälla och låses upp i ett eget steg som aldrig kan stoppa körningen.
+      # Finns filen inte än (före första hämtningen) händer ingenting.
+      - name: Lås upp utland.js (bara i arbetskopian)
+        continue-on-error: true
+        env:
+          STATNYCKEL: ${{ secrets.STATNYCKEL }}
+        run: node skript/las.js upp utland.js
+
       # Körningarnas publika nyckel. Med den kan veckoanalysens schemalagda körning – som inte har STATNYCKEL – låsa
       # sina filer så att vakten här i GitHub kan läsa dem. Nyckeln är härledd ur STATNYCKEL men är inte hemlig.
       # Filen skrivs bara om den saknas eller om hemligheten har bytts.
@@ -81,6 +89,14 @@ jobs:
         continue-on-error: true
         run: python3 skript/pris.py
 
+      # Priser i grannländerna (Energy-Charts). Sidokälla: faller steget ligger förra utland.js kvar och övrig data påverkas inte.
+      # Hämtar bara när dagens eller (efter 12:45) morgondagens priser saknas; högst ett varv, 31 s mellan anropen.
+      - name: Priser i grannländerna (utland.js)
+        id: utland
+        continue-on-error: true
+        timeout-minutes: 8
+        run: python3 skript/utland.py
+
       # Rubriker till "El nyhetsflöde". Faller den behålls förra filen – övriga data påverkas inte.
       # Skriptet avslutar med fel först när INGEN källa gick att läsa; då blir körningen röd i sista steget.
       - name: Nyhetsrubriker (nyheter.js)
@@ -94,6 +110,7 @@ jobs:
           UTFALL_UMM: ${{ steps.umm.outcome }}
           UTFALL_EI: ${{ steps.ei.outcome }}
           UTFALL_PRIS: ${{ steps.pris.outcome }}
+          UTFALL_UTLAND: ${{ steps.utland.outcome }}
         run: python3 skript/status.py
 
       # Källan lägger ut morgondagens priser strax efter 13:00, ofta någon minut efter att den här körningen läst.
@@ -115,9 +132,21 @@ jobs:
           node skript/las.js las
           node skript/las.js kontroll
 
+      # utland.js låses i ett eget steg. Går låsningen eller spärren inte igenom läggs den publicerade filen tillbaka
+      # (eller tas bort om ingen är publicerad): övriga datafiler publiceras ändå, och en olåst utland.js publiceras aldrig.
+      - name: Lås utland.js och kontrollera att den inte är olåst
+        continue-on-error: true
+        env:
+          STATNYCKEL: ${{ secrets.STATNYCKEL }}
+        run: |
+          if node skript/las.js las utland.js && node skript/las.js kontroll utland.js; then exit 0; fi
+          echo "utland.js gick inte att låsa – den publicerade ligger kvar."
+          git checkout -- utland.js 2>/dev/null || rm -f utland.js
+          exit 1
+
       - name: Spärr – bara datafilerna får ändras
         run: |
-          andrade=$(git status --porcelain | sed 's/^...//' | grep -v -E '^((umm|ei|pris|status|nyheter|nyheter-arkiv)\.js|skript/korningsnyckel-publik\.pem)$' || true)
+          andrade=$(git status --porcelain | sed 's/^...//' | grep -v -E '^((umm|ei|pris|status|nyheter|nyheter-arkiv|utland)\.js|skript/korningsnyckel-publik\.pem)$' || true)
           if [ -n "$andrade" ]; then echo "Andra filer ändrade: $andrade"; exit 1; fi
 
       - name: Committa och pusha om något ändrats
@@ -125,7 +154,7 @@ jobs:
           git config user.name "data-bot"
           git config user.email "data-bot@users.noreply.github.com"
           mkdir -p /tmp/ny
-          for f in umm.js ei.js pris.js status.js nyheter.js nyheter-arkiv.js; do if [ -f "$f" ]; then cp "$f" /tmp/ny/; fi; done
+          for f in umm.js ei.js pris.js status.js nyheter.js nyheter-arkiv.js utland.js; do if [ -f "$f" ]; then cp "$f" /tmp/ny/; fi; done
           if [ -f skript/korningsnyckel-publik.pem ]; then cp skript/korningsnyckel-publik.pem /tmp/ny/korningsnyckel-publik.pem; fi
           # Lägg alltid de nya datafilerna ovanpå senaste main. Då kan det aldrig bli en krock,
           # även om något annat publicerats medan körningen gick.
@@ -135,7 +164,10 @@ jobs:
             cp /tmp/ny/*.js .
             # Sista spärren: en olåst datafil får aldrig publiceras.
             node skript/las.js kontroll
+            node skript/las.js kontroll utland.js
             git add umm.js ei.js pris.js status.js nyheter.js nyheter-arkiv.js 2>/dev/null || true
+            # utland.js för sig: finns den inte än (före första hämtningen) får raden ovan inte sluta lägga till de andra.
+            if [ -f utland.js ]; then git add utland.js; fi
             if [ -f /tmp/ny/korningsnyckel-publik.pem ]; then cp /tmp/ny/korningsnyckel-publik.pem skript/korningsnyckel-publik.pem; git add skript/korningsnyckel-publik.pem; fi
             if git diff --cached --quiet; then echo "Ingen ändring."; exit 0; fi
             git commit -q -m "Data: uppdatering $(date -u +%Y-%m-%dT%H:%MZ)"
