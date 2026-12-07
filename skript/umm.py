@@ -150,7 +150,7 @@ def main():
                            "tillg": p.get("availableCapacity")})
         return ut
 
-    produktion, overforing, ovrigt, slutade = [], [], [], []
+    produktion, overforing, ovrigt, slutade, typ5_alla, r13_fel = [], [], [], [], [], []
     for m in alla.values():
         if m.get("isOutdated") or m.get("cancellationReason"):
             continue
@@ -174,6 +174,13 @@ def main():
                     and (b_ - a_) < timedelta(days=MAX_LANGD_DAGAR_TYP5)):
                 ovrigt.append({**bas, "omraden": sorted(set(omr)), "start": m.get("eventStart"), "stopp": m.get("eventStop"),
                                "enheter": enheter(m.get("otherMarketUnits"))})
+            if not r13_fel:
+                try:    # Alla typ 5 (också utgångna): kedjan i R14 nedan. Fel här stoppar aldrig hämtningen.
+                    if omr and a_ and b_:
+                        typ5_alla.append({**bas, "omraden": sorted(set(omr)), "start": m.get("eventStart"), "stopp": m.get("eventStop"),
+                                          "enheter": enheter(m.get("otherMarketUnits"))})
+                except Exception as e:  # noqa: BLE001
+                    r13_fel.append(e)
             continue
         # Två varianter i API:et: generationUnits (enhet i en anläggning) och productionUnits (hel anläggning).
         for falt in ("generationUnits", "productionUnits"):
@@ -187,15 +194,17 @@ def main():
                                        "anlaggning": g.get("productionUnitName") or g.get("name"),
                                        "enhet": g.get("name"), "bransle": g.get("fuelType"),
                                        "installerat": g.get("installedCapacity"), "perioder": per})
-                if str(g.get("fuelType")) == "14":
-                    # Avslutade kärnkraftsperioder: kandidater för "forlangda" nedan (R13).
-                    ga = [p for p in g.get("timePeriods") or [] if p.get("unavailableCapacity") is not None
-                          and iso(p.get("eventStart")) and iso(p.get("eventStop")) and iso(p.get("eventStart")) < iso(p.get("eventStop")) <= nu]
-                    if ga:
-                        slutade.append(({**bas, "omrade": omr, "kalla_falt": falt,
-                                         "anlaggning": g.get("productionUnitName") or g.get("name"),
-                                         "enhet": g.get("name"), "bransle": g.get("fuelType"),
-                                         "installerat": g.get("installedCapacity")}, ga))
+                if str(g.get("fuelType")) == "14" and not r13_fel:
+                    try:    # Avslutade kärnkraftsperioder: kandidater för "forlangda" nedan (R13). Fel här stoppar aldrig hämtningen.
+                        ga = [p for p in g.get("timePeriods") or [] if p.get("unavailableCapacity") is not None
+                              and iso(p.get("eventStart")) and iso(p.get("eventStop")) and iso(p.get("eventStart")) < iso(p.get("eventStop")) <= nu]
+                        if ga:
+                            slutade.append(({**bas, "omrade": omr, "kalla_falt": falt,
+                                             "anlaggning": g.get("productionUnitName") or g.get("name"),
+                                             "enhet": g.get("name"), "bransle": g.get("fuelType"),
+                                             "installerat": g.get("installedCapacity")}, ga))
+                    except Exception as e:  # noqa: BLE001
+                        r13_fel.append(e)
         for t in m.get("transmissionUnits") or []:
             # Nord Pool: kraften går FRÅN inArea TILL outArea (kontrollerat: SE3->SE4 = 6200 MW, SE3->SE3A = 2810 MW).
             fran, till = t.get("inAreaName"), t.get("outAreaName")
@@ -227,25 +236,51 @@ def main():
         "utan_effekt": utan_effekt,
     }
 
-    # Facit ringhals3-6dec v2, R13 (Abbe 7 dec, svar 13): ett kärnkraftsavbrott vars stopp har passerat behålls så länge ett
-    # typ 5-meddelande med reaktorn som enda enhet har stopp > nu och start inom avbrottet. Eget fält "forlangda" (bara när det
-    # finns något): sidan före ändringen läser det inte, och kontroll.py jämför bara produktion, overforing och ovrigt.
-    def reaktor(namn):
-        r = re.search(r"(forsmark|ringhals|oskarshamn)\D*(\d)", namn or "", re.I)
-        return r.group(1)[0].upper() + r.group(2) if r else None
-    typ5 = [(reaktor(x["enheter"][0]), iso(x["start"]), iso(x["stopp"])) for x in ovrigt if len(x["enheter"]) == 1]
-    typ5 = [x for x in typ5 if x[0] and x[1] and x[2] and x[2] > nu]
-    forlangda = []
-    for m, ga in slutade:
-        k = reaktor(m["anlaggning"]) or reaktor(m["enhet"])
-        per = [{"start": p.get("eventStart"), "stopp": p.get("eventStop"), "installerat": p.get("installedCapacity"),
-                "ej_tillg": p.get("unavailableCapacity"), "tillg": p.get("availableCapacity")}
-               for p in ga if any(x[0] == k and iso(p.get("eventStart")) <= x[1] <= iso(p.get("eventStop")) for x in typ5)]
-        if k and per:
-            forlangda.append({**m, "perioder": per})
-    if forlangda:
-        forlangda.sort(key=lambda x: (x["perioder"][0]["start"], x["anlaggning"] or ""))
-        data["forlangda"] = forlangda
+    # Facit ringhals3-6dec v3, R13 och R14 (Abbe 7 dec, svar 13 och 18): ett kärnkraftsavbrott vars stopp har passerat behålls så
+    # länge något typ 5 i kedjan har stopp > nu. Kedjan: typ 5 med reaktorn som enda enhet, äldst publicerat först; varje typ 5 som
+    # börjar inom det slut som gäller (från avbrottets start) flyttar slutet. Typ 5 i kedjan som inte finns i ovrigt (t.ex. utgångna)
+    # sparas också, så att sidan kan visa "Tidigare …". Eget fält "forlangda" (bara när det finns något): sidan före ändringen läser
+    # det inte, och kontroll.py jämför bara produktion, overforing och ovrigt. Fel här: umm.js skrivs utan forlangda.
+    try:
+        if r13_fel:
+            raise r13_fel[0]
+
+        def reaktor(namn):
+            r = re.search(r"(forsmark|ringhals|oskarshamn)\D*(\d)", "" if namn is None else str(namn), re.I)
+            return r.group(1)[0].upper() + r.group(2) if r else None
+        kedjor = {}
+        for x in typ5_alla:
+            enh = x.get("enheter") or []
+            k, a_, b_, pub = (reaktor(enh[0]) if len(enh) == 1 else None), iso(x.get("start")), iso(x.get("stopp")), iso(x.get("publicerad"))
+            if k and a_ and b_ and pub:
+                kedjor.setdefault(k, []).append((pub, a_, b_, x))
+        for k in kedjor:
+            kedjor[k].sort(key=lambda y: y[0])
+        i_ovrigt = {x.get("id") for x in ovrigt}
+        forlangda, sparade = [], set()
+        for m, ga in slutade:
+            k = reaktor(m["anlaggning"]) or reaktor(m["enhet"])
+            per = []
+            for p in ga:
+                slut_, lankar = iso(p.get("eventStop")), []
+                for pub, a_, b_, x in kedjor.get(k, []):
+                    if iso(p.get("eventStart")) <= a_ <= slut_:
+                        slut_ = b_
+                        lankar.append((b_, x))
+                if any(b_ > nu for b_, x in lankar):
+                    per.append({"start": p.get("eventStart"), "stopp": p.get("eventStop"), "installerat": p.get("installedCapacity"),
+                                "ej_tillg": p.get("unavailableCapacity"), "tillg": p.get("availableCapacity")})
+                    for b_, x in lankar:
+                        if x.get("id") not in i_ovrigt and x.get("id") not in sparade:
+                            sparade.add(x.get("id"))
+                            forlangda.append(x)
+            if per:
+                forlangda.append({**m, "perioder": per})
+        if forlangda:
+            forlangda.sort(key=lambda x: ((x.get("perioder") or [{}])[0].get("start") or x.get("start") or "", x.get("anlaggning") or x.get("utgivare") or ""))
+            data["forlangda"] = forlangda
+    except Exception as e:  # noqa: BLE001 – bara typen loggas (loggen är publik); hämtningen i övrigt påverkas inte
+        print(f"VARNING: forlangda kunde inte räknas fram ({type(e).__name__}) – umm.js skrivs utan forlangda.", file=sys.stderr)
 
     if gammal:
         g_hamtat = gammal.pop("hamtat", None)
