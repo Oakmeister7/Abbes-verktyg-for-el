@@ -195,9 +195,9 @@ def main():
                                        "enhet": g.get("name"), "bransle": g.get("fuelType"),
                                        "installerat": g.get("installedCapacity"), "perioder": per})
                 if str(g.get("fuelType")) == "14" and not r13_fel:
-                    try:    # Avslutade kärnkraftsperioder: kandidater för "forlangda" nedan (R13). Fel här stoppar aldrig hämtningen.
+                    try:    # Påbörjade kärnkraftsperioder: kedjan och kandidater för "forlangda" nedan (R13/R14). Fel här stoppar aldrig hämtningen.
                         ga = [p for p in g.get("timePeriods") or [] if p.get("unavailableCapacity") is not None
-                              and iso(p.get("eventStart")) and iso(p.get("eventStop")) and iso(p.get("eventStart")) < iso(p.get("eventStop")) <= nu]
+                              and iso(p.get("eventStart")) and iso(p.get("eventStop")) and nu >= iso(p.get("eventStart")) < iso(p.get("eventStop"))]
                         if ga:
                             slutade.append(({**bas, "omrade": omr, "kalla_falt": falt,
                                              "anlaggning": g.get("productionUnitName") or g.get("name"),
@@ -236,46 +236,86 @@ def main():
         "utan_effekt": utan_effekt,
     }
 
-    # Facit ringhals3-6dec v3, R13 och R14 (Abbe 7 dec, svar 13 och 18): ett kärnkraftsavbrott vars stopp har passerat behålls så
-    # länge något typ 5 i kedjan har stopp > nu. Kedjan: typ 5 med reaktorn som enda enhet, äldst publicerat först; varje typ 5 som
-    # börjar inom det slut som gäller (från avbrottets start) flyttar slutet. Typ 5 i kedjan som inte finns i ovrigt (t.ex. utgångna)
-    # sparas också, så att sidan kan visa "Tidigare …". Eget fält "forlangda" (bara när det finns något): sidan före ändringen läser
-    # det inte, och kontroll.py jämför bara produktion, overforing och ovrigt. Fel här: umm.js skrivs utan forlangda.
+    # Facit ringhals3-6dec v4, R13, R14 och R15 (Abbe 7 dec, svar 13, 18, 21–23) – samma regel som sidan (index.html, karnkraft):
+    # kedjan räknas i publiceringsordning; varje typ 5 (reaktorn som enda enhet, utgivare, start ≤ nu, kortare än ett år) räknas från
+    # det datum som gällde närmast före det: förra typ 5 i kedjan, eller – finns inget eller har det ersatts av ett nyare
+    # avbrottsmeddelande med annan slutdag (R3 b) – avbrottet (publicerat före, störst bortfall) som typ 5 började inom.
+    # Lever kedjan (något kopplat typ 5 har stopp > nu) behålls reaktorns avslutade perioder som pågick när första typ 5 i kedjan
+    # började, och kopplade typ 5 som inte finns i ovrigt. Eget fält "forlangda" (bara när det finns något): sidan före ändringen
+    # läser det inte, och kontroll.py jämför bara produktion, overforing och ovrigt. Fel här: umm.js skrivs utan forlangda.
     try:
         if r13_fel:
             raise r13_fel[0]
+        from zoneinfo import ZoneInfo
+        se = ZoneInfo("Europe/Stockholm")
 
         def reaktor(namn):
             r = re.search(r"(forsmark|ringhals|oskarshamn)\D*(\d)", "" if namn is None else str(namn), re.I)
             return r.group(1)[0].upper() + r.group(2) if r else None
+
+        def dag(d):   # R12: 00:00 svensk tid räknas till föregående dag
+            d = d.astimezone(se)
+            return (d - timedelta(minutes=1)).date() if (d.hour, d.minute) == (0, 0) else d.date()
         kedjor = {}
         for x in typ5_alla:
             enh = x.get("enheter") or []
             k, a_, b_, pub = (reaktor(enh[0]) if len(enh) == 1 else None), iso(x.get("start")), iso(x.get("stopp")), iso(x.get("publicerad"))
-            if k and a_ and b_ and pub:
+            if (k and a_ and b_ and pub and str(x.get("utgivare") or "").strip() and a_ <= nu
+                    and (b_ - a_) < timedelta(days=MAX_LANGD_DAGAR_TYP5)):
                 kedjor.setdefault(k, []).append((pub, a_, b_, x))
-        for k in kedjor:
-            kedjor[k].sort(key=lambda y: y[0])
-        i_ovrigt = {x.get("id") for x in ovrigt}
-        forlangda, sparade = [], set()
+        perioder = {}
         for m, ga in slutade:
-            k = reaktor(m["anlaggning"]) or reaktor(m["enhet"])
-            per = []
+            k, pub = reaktor(m["anlaggning"]) or reaktor(m["enhet"]), iso(m.get("publicerad"))
             for p in ga:
-                slut_, lankar = iso(p.get("eventStop")), []
-                for pub, a_, b_, x in kedjor.get(k, []):
-                    if iso(p.get("eventStart")) <= a_ <= slut_:
-                        slut_ = b_
-                        lankar.append((b_, x))
-                if any(b_ > nu for b_, x in lankar):
-                    per.append({"start": p.get("eventStart"), "stopp": p.get("eventStop"), "installerat": p.get("installedCapacity"),
-                                "ej_tillg": p.get("unavailableCapacity"), "tillg": p.get("availableCapacity")})
-                    for b_, x in lankar:
-                        if x.get("id") not in i_ovrigt and x.get("id") not in sparade:
-                            sparade.add(x.get("id"))
-                            forlangda.append(x)
-            if per:
-                forlangda.append({**m, "perioder": per})
+                ej = p.get("unavailableCapacity")
+                if k and pub and isinstance(ej, (int, float)) and not isinstance(ej, bool) and ej > 0:
+                    perioder.setdefault(k, []).append({"s": iso(p.get("eventStart")), "e": iso(p.get("eventStop")), "ej": ej, "pub": pub, "m": m, "p": p})
+
+        def efter(P, a, b):
+            c = None
+            for p in P:
+                if a < p["pub"] <= b and (c is None or p["pub"] > c["pub"] or (p["m"] is c["m"] and p["e"] > c["e"])):
+                    c = p
+            return c
+
+        def kedja(P, L):
+            sist, lankar = None, []
+            for pub, a_, b_, x in sorted(L, key=lambda y: y[0]):
+                E = S = None
+                if sist:
+                    c = efter(P, sist[0], pub)
+                    if c and dag(c["e"]) not in {dag(p["e"]) for p in P if p["pub"] <= sist[0]}:
+                        sist = None
+                    else:
+                        E, S = sist[2], sist[4]
+                if not sist:
+                    bas_ = None
+                    for p in P:
+                        if p["pub"] <= pub and p["s"] <= a_ <= p["e"] and (bas_ is None or p["ej"] > bas_["ej"] or (p["ej"] == bas_["ej"] and p["e"] > bas_["e"])):
+                            bas_ = p
+                    if bas_:
+                        E, S = bas_["e"], bas_["s"]
+                if E is not None and S <= a_ <= E and dag(b_) != dag(E):
+                    sist = (pub, a_, b_, x, S)
+                    lankar.append(sist)
+            return lankar
+        i_ovrigt = {x.get("id") for x in ovrigt}
+        forlangda, sparade, behall = [], set(), {}
+        for k, L in kedjor.items():
+            P = perioder.get(k, [])
+            lankar = kedja(P, L)
+            if any(l[2] > nu for l in lankar):
+                forst = min(l[1] for l in lankar)
+                for p in P:
+                    if p["e"] <= nu and p["e"] >= forst:
+                        behall.setdefault(id(p["m"]), (p["m"], []))[1].append(p["p"])
+                for l in lankar:
+                    if l[3].get("id") not in i_ovrigt and l[3].get("id") not in sparade:
+                        sparade.add(l[3].get("id"))
+                        forlangda.append(l[3])
+        for m, ga in behall.values():
+            forlangda.append({**m, "perioder": [{"start": p.get("eventStart"), "stopp": p.get("eventStop"), "installerat": p.get("installedCapacity"),
+                                                 "ej_tillg": p.get("unavailableCapacity"), "tillg": p.get("availableCapacity")} for p in ga]})
         if forlangda:
             forlangda.sort(key=lambda x: ((x.get("perioder") or [{}])[0].get("start") or x.get("start") or "", x.get("anlaggning") or x.get("utgivare") or ""))
             data["forlangda"] = forlangda
