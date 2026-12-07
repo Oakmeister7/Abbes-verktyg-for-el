@@ -5,7 +5,7 @@ Körs av GitHub Actions (.github/workflows/uppdatera.yml). Bara standardbibliote
 Talen kopieras rakt ur Nord Pools fält. Inga egna beräkningar här,
 utom filtrering på tidsfönster och borttag av dubbletter.
 """
-import json, os, sys, time, urllib.parse, urllib.request
+import json, os, re, sys, time, urllib.parse, urllib.request
 from datetime import datetime, timedelta, timezone
 
 API = "https://ummapi.nordpoolgroup.com"
@@ -150,7 +150,7 @@ def main():
                            "tillg": p.get("availableCapacity")})
         return ut
 
-    produktion, overforing, ovrigt = [], [], []
+    produktion, overforing, ovrigt, slutade = [], [], [], []
     for m in alla.values():
         if m.get("isOutdated") or m.get("cancellationReason"):
             continue
@@ -187,6 +187,15 @@ def main():
                                        "anlaggning": g.get("productionUnitName") or g.get("name"),
                                        "enhet": g.get("name"), "bransle": g.get("fuelType"),
                                        "installerat": g.get("installedCapacity"), "perioder": per})
+                if str(g.get("fuelType")) == "14":
+                    # Avslutade kärnkraftsperioder: kandidater för "forlangda" nedan (R13).
+                    ga = [p for p in g.get("timePeriods") or [] if p.get("unavailableCapacity") is not None
+                          and iso(p.get("eventStart")) and iso(p.get("eventStop")) and iso(p.get("eventStart")) < iso(p.get("eventStop")) <= nu]
+                    if ga:
+                        slutade.append(({**bas, "omrade": omr, "kalla_falt": falt,
+                                         "anlaggning": g.get("productionUnitName") or g.get("name"),
+                                         "enhet": g.get("name"), "bransle": g.get("fuelType"),
+                                         "installerat": g.get("installedCapacity")}, ga))
         for t in m.get("transmissionUnits") or []:
             # Nord Pool: kraften går FRÅN inArea TILL outArea (kontrollerat: SE3->SE4 = 6200 MW, SE3->SE3A = 2810 MW).
             fran, till = t.get("inAreaName"), t.get("outAreaName")
@@ -217,6 +226,26 @@ def main():
         # Avbrott som källan anmält utan MW-tal. Sidan visar dem inte men säger att de finns.
         "utan_effekt": utan_effekt,
     }
+
+    # Facit ringhals3-6dec v2, R13 (Abbe 7 dec, svar 13): ett kärnkraftsavbrott vars stopp har passerat behålls så länge ett
+    # typ 5-meddelande med reaktorn som enda enhet har stopp > nu och start inom avbrottet. Eget fält "forlangda" (bara när det
+    # finns något): sidan före ändringen läser det inte, och kontroll.py jämför bara produktion, overforing och ovrigt.
+    def reaktor(namn):
+        r = re.search(r"(forsmark|ringhals|oskarshamn)\D*(\d)", namn or "", re.I)
+        return r.group(1)[0].upper() + r.group(2) if r else None
+    typ5 = [(reaktor(x["enheter"][0]), iso(x["start"]), iso(x["stopp"])) for x in ovrigt if len(x["enheter"]) == 1]
+    typ5 = [x for x in typ5 if x[0] and x[1] and x[2] and x[2] > nu]
+    forlangda = []
+    for m, ga in slutade:
+        k = reaktor(m["anlaggning"]) or reaktor(m["enhet"])
+        per = [{"start": p.get("eventStart"), "stopp": p.get("eventStop"), "installerat": p.get("installedCapacity"),
+                "ej_tillg": p.get("unavailableCapacity"), "tillg": p.get("availableCapacity")}
+               for p in ga if any(x[0] == k and iso(p.get("eventStart")) <= x[1] <= iso(p.get("eventStop")) for x in typ5)]
+        if k and per:
+            forlangda.append({**m, "perioder": per})
+    if forlangda:
+        forlangda.sort(key=lambda x: (x["perioder"][0]["start"], x["anlaggning"] or ""))
+        data["forlangda"] = forlangda
 
     if gammal:
         g_hamtat = gammal.pop("hamtat", None)
