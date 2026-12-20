@@ -27,6 +27,8 @@ MAX_SKIP = 200000
 # Ett svar med nästan inga meddelanden är ett fel hos källan, inte ett lugnt elsystem.
 MIN_TOTAL = 1000
 MIN_ANDEL_AV_FORRA = 0.5
+# Tillåt äldre format, men om mer än hälften av alla mottagna poster är okända misstänker vi ett formatbyte.
+MIN_ANDEL_IGENKANDA = 0.5
 # Enstaka avbrott kan sakna MW-tal hos källan. De tas inte med (går inte att räkna på) men stoppar inte resten.
 # Saknar många perioder MW-tal har Nord Pool troligen bytt format – då skrivs ingenting.
 MAX_UTAN_EFFEKT = 3
@@ -92,6 +94,22 @@ def iso(s):
     return d.astimezone(timezone.utc) if d.tzinfo else d.replace(tzinfo=timezone.utc)
 
 
+def kant_format(m):
+    """Känn igen fälten som behövs för att hitta avbrott, även i gamla meddelanden."""
+    if m.get("messageType") == 5:
+        return isinstance(m.get("areas"), list) and bool(m["areas"]) and "eventStart" in m
+    for k in ("generationUnits", "productionUnits", "transmissionUnits"):
+        if not isinstance(m.get(k), list):
+            continue
+        for enhet in m[k]:
+            if not isinstance(enhet, dict) or not any(enhet.get(f) for f in ("areaEic", "inAreaEic", "outAreaEic")):
+                continue
+            tider = enhet.get("timePeriods")
+            if isinstance(tider, list) and any(isinstance(p, dict) and "eventStart" in p and "eventStop" in p for p in tider):
+                return True
+    return False
+
+
 def main():
     nu = datetime.now(timezone.utc)
     slut = nu + timedelta(days=FONSTER_DAGAR)
@@ -108,6 +126,7 @@ def main():
     forra_total = gammal.get("total") if gammal else None
 
     alla, skip, total = {}, 0, None
+    igenkanda = 0
     while True:
         d = hamta("/messages", {"Areas": list(OMRADEN), "Limit": SIDA, "Skip": skip})
         if not isinstance(d, dict) or not isinstance(d.get("items"), list):
@@ -116,8 +135,12 @@ def main():
         items = d["items"]
         total = d.get("total", total)
         for m in items:
-            mid = m.get("messageId")
-            if mid and (mid not in alla or (m.get("version") or 0) > (alla[mid].get("version") or 0)):
+            mid = m.get("messageId") if isinstance(m, dict) else None
+            if not ((isinstance(mid, str) and mid.strip()) or (type(mid) is int and mid > 0)):
+                continue
+            if kant_format(m):
+                igenkanda += 1
+            if mid not in alla or (m.get("version") or 0) > (alla[mid].get("version") or 0):
                 alla[mid] = m
         skip += len(items)
         if not items or skip >= (total or 0) or skip > MAX_SKIP:
@@ -130,6 +153,11 @@ def main():
     if total < MIN_TOTAL or (isinstance(forra_total, int) and total < forra_total * MIN_ANDEL_AV_FORRA):
         # Tomt eller kraftigt krympt svar: sidan skulle visa "lugnt i kraftsystemet" på felaktig grund.
         print(f"FEL: Nord Pool svarade med bara {total} meddelanden (förra gången {forra_total}) – skriver inte.", file=sys.stderr)
+        sys.exit(1)
+
+    # Kontrollera före tidsfiltret – det kan vara helt lugnt just de närmaste två veckorna.
+    if igenkanda < skip * MIN_ANDEL_IGENKANDA:
+        print(f"FEL: bara {igenkanda} av {skip} meddelanden har användbart messageId och känt format – skriver inte.", file=sys.stderr)
         sys.exit(1)
 
     utan_effekt, antal_perioder = [], [0]

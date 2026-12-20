@@ -22,7 +22,8 @@ OMR = ["SE1", "SE2", "SE3", "SE4"]
 # (rubriker, meddelanden, MW-tal, priser). KONTROLL_VISA_ALLT=ja visar allt och får bara användas på egen dator.
 VISA_ALLT = os.environ.get("KONTROLL_VISA_ALLT", "") == "ja"
 TYSTA = {"UMM-RA-KARN", "UMM-RA-LEDNING", "UMM-FIL-OVRIGT", "NYHET", "STATUS-RA"}
-RENSA = {"mw", "karnkraft_senaste_mw", "rubrik", "lank", "anm", "spot", "magasin", "url", "stdout", "stderr", "enhet", "typer"}
+RENSA = {"mw", "karnkraft_senaste_mw", "rubrik", "lank", "anm", "spot", "magasin", "url", "stdout", "stderr", "enhet", "typer",
+         "medel_eur_mwh", "medel_ore", "min_ore", "max_ore", "lagrat_varden"}
 ANTAL = {"ra", "fil", "nya_eller_andrade", "borta", "nya", "andrade"}
 _tysta = {}
 
@@ -94,9 +95,12 @@ def kontroll_statusregler():
     """Godkänner den skärpta kontrollen i status.py de filer som ligger publicerade just nu?"""
     import status
     r = {}
-    for fil, f in (("umm.js", status.kontroll_umm), ("ei.js", status.kontroll_ei), ("pris.js", status.kontroll_pris)):
+    for fil, f in (("umm.js", status.kontroll_umm), ("ei.js", status.kontroll_ei), ("pris.js", status.kontroll_pris),
+                   ("utland.js", status.kontroll_utland)):
         try:
             r[fil] = f(las_js(fil)) or "godkänd"
+        except FileNotFoundError:
+            r[fil] = "saknas"
         except Exception as e:  # noqa: BLE001
             r[fil] = "KRASCH %s: %s" % (type(e).__name__, e)
     for fil, svar in r.items():
@@ -126,14 +130,21 @@ def kontroll_pris():
                 rad["svar"] = "ej publicerat (404)"
                 ut("PRIS", rad)
                 continue
-            poster = sorted(poster, key=lambda p: str(p.get("time_start", "")))
+            try:
+                poster = sorted(poster, key=lambda p: epok(p["time_start"]))
+                ts = [epok(p["time_start"]) for p in poster]
+                te = [epok(p["time_end"]) for p in poster]
+                lokal0 = datetime.fromtimestamp(ts[0], SE)
+            except (KeyError, IndexError, TypeError, ValueError, OverflowError, OSError):
+                rad["skarp_kontroll"] = "UNDERKÄND"
+                rad["fel"] = "saknad eller ogiltig tid i prissvaret"
+                anteckna("hard", "PRIS-SKARP-KONTROLL", "%s %s" % (dag.isoformat(), o))
+                ut("PRIS", rad)
+                continue
             farska[(dag.isoformat(), o)] = poster
             sek = [p["SEK_per_kWh"] for p in poster]
             eur = [p["EUR_per_kWh"] for p in poster]
             exr = sorted({p.get("EXR") for p in poster})
-            ts = [epok(p["time_start"]) for p in poster]
-            te = [epok(p["time_end"]) for p in poster]
-            lokal0 = datetime.fromtimestamp(ts[0], SE)
             rad.update({
                 "n": len(poster), "falt": sorted(poster[0].keys()),
                 "forsta": poster[0]["time_start"], "sista_slut": poster[-1]["time_end"],
@@ -150,7 +161,8 @@ def kontroll_pris():
                 pris.tolka(poster, dag)
                 rad["skarp_kontroll"] = "godkänd"
             except ValueError as e:
-                rad["skarp_kontroll"] = "UNDERKÄND: %s" % e
+                # Feltexten från pris.py kan innehålla själva priset.
+                rad["skarp_kontroll"] = "UNDERKÄND: %s" % e if VISA_ALLT else "UNDERKÄND"
                 anteckna("hard", "PRIS-SKARP-KONTROLL", "%s %s" % (dag.isoformat(), o))
             L = lagrat["dagar"].get(dag.isoformat(), {}).get(o)
             if not L:
@@ -178,6 +190,7 @@ def kontroll_pris():
                 if olika:
                     anteckna("hard", "PRIS-SKILJER", "%s %s: %s" % (dag.isoformat(), o, ",".join(olika)))
                 rad["lagrat_varden"] = {x: L.get(x) for x in ("eur_mwh", "ore_kwh", "min_ore", "max_ore", "n")}
+                rad["lagrat_antal"] = L.get("n")
             ut("PRIS", rad)
 
     # Oberoende källa: Energy-Charts (ENTSO-E via Fraunhofer ISE). Bara skillnaden skrivs ut.

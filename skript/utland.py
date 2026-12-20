@@ -13,7 +13,7 @@ Regler:
   * Pris = dygnsmedel av dygnets kvartar i svensk tid (00:00–24:00), EUR/MWh. Alla dygnets kvartar måste finnas
     (96, eller 92/100 vid omställning), annars ingen dag (V3-2). −0,00 skrivs som 0.0 (V3-6).
   * Bara i dag och i morgon sparas. Äldre dagar rensas.
-  * Hämtar bara när det behövs (hämtvillkoret B1–B3 i facit v2, se behover()).
+  * Hämtar bara zoner som saknar ett dygn. För ofria zoner sparas bara zonkoden för nästa licenskontroll.
     Högst ett varv per körning, zonerna i fast ordning, minst 31 s mellan anropen (källans gräns: 2 per minut).
     Vid 429 väntas max(Retry-After, pausen), högst tre försök per zon; tredje 429 eller Retry-After över 120 s avbryter varvet.
     Tidsgränsen för hela varvet (TIDSGRANS_S, 330 s) går före: skulle nästa anrop eller väntan passera den avbryts varvet,
@@ -82,15 +82,16 @@ def giltig_dag(post, k):
 def las_gammal(dagar_kvar):
     """Förra körningens fil (okrypterad). Bara giltiga, fria zoner och dagar som ska vara kvar tas med."""
     if not os.path.exists(UT):
-        return None, {}
+        return None, {}, set()
     try:
-        t = open(UT, encoding="utf-8").read()
+        with open(UT, encoding="utf-8") as f:
+            t = f.read()
         d = json.loads(t[t.index("{", t.index("window.UTLAND")):t.rindex("}") + 1])
     except Exception as e:  # noqa: BLE001
         print(f"VARNING: {UT} går inte att läsa ({type(e).__name__}) – börjar från tomt.", file=sys.stderr)
-        return None, {}
+        return None, {}, set()
     if not isinstance(d, dict):
-        return None, {}
+        return None, {}, set()
     zoner = {}
     zd = d.get("zoner") if isinstance(d.get("zoner"), dict) else {}
     for z in ZONER:
@@ -101,25 +102,28 @@ def las_gammal(dagar_kvar):
                  if k in dagar_kvar and giltig_dag(v, k)} if isinstance(x.get("dagar"), dict) else {}
         zoner[z] = {"licens": x["licens"], "dagar": dagar}
     hamtat = d.get("hamtat") if isinstance(d.get("hamtat"), str) else None
-    return hamtat, zoner
+    ofria = d.get("ofria")
+    return hamtat, zoner, {z for z in ZONER if z not in zoner and isinstance(ofria, list) and z in ofria}
 
 
-def behover(zoner, hamtat, nu_se):
-    """Hämtvillkoret (facit v2, V2-3). B1: någon zon i filen saknar dagens dygn. B2: klockan är 12:45 eller senare och
-    någon zon saknar morgondagen. B3: inga zoner (fil saknas, oläslig eller tomt "zoner") – hämta bara om hamtat saknas,
-    är före dagens 00:00, eller klockan är 12:45 eller senare och hamtat är före dagens 12:45."""
+def behover(zoner, hamtat, nu_se, ofria):
+    """En saknad zon kan ha fallit på nätfel. Försök igen även när övriga zoner är klara."""
     idag = nu_se.date()
     efter = nu_se.time() >= GRANS_MORGON
-    if zoner:
-        return any(idag.isoformat() not in z["dagar"] for z in zoner.values()) or \
-            (efter and any((idag + timedelta(days=1)).isoformat() not in z["dagar"] for z in zoner.values()))
+    krav = {idag.isoformat()}
+    if efter:
+        krav.add((idag + timedelta(days=1)).isoformat())
+    saknar = {z for z, x in zoner.items() if krav.difference(x["dagar"])}
+    # Ofria zoner provas bara när det gamla villkoret B1–B3 skulle ha startat ett varv,
+    # högst en gång per tidsfönster (från midnatt respektive 12:45).
+    grans = datetime.combine(idag, GRANS_MORGON, SE) if efter else svensk_midnatt(idag)
     try:
         h = datetime.fromisoformat(hamtat.replace("Z", "+00:00"))
-        if h.tzinfo is None:
-            raise ValueError
-    except Exception:  # noqa: BLE001
-        return True
-    return h < svensk_midnatt(idag) or (efter and h < datetime.combine(idag, GRANS_MORGON, SE))
+        nytt_fonster = h.tzinfo is None or h < grans
+    except (AttributeError, ValueError):
+        nytt_fonster = True
+    prova_licens = nytt_fonster and (not zoner or bool(saknar))
+    return [z for z in ZONER if z in saknar or (z not in zoner and (z not in ofria or prova_licens))]
 
 
 def hamta(bas, zon, start, slut):
@@ -184,9 +188,9 @@ def main():
     imorgon = idag + timedelta(days=1)
     kvar = {idag.isoformat(), imorgon.isoformat()}
 
-    gammal_hamtat, gamla = las_gammal(kvar)
+    gammal_hamtat, gamla, ofria = las_gammal(kvar)
     zoner = {z: {"licens": v["licens"], "dagar": dict(v["dagar"])} for z, v in gamla.items()}
-    behov = behover(zoner, gammal_hamtat, nu_se)
+    behov = behover(zoner, gammal_hamtat, nu_se, ofria)
 
     hamtat, fel, svarade = gammal_hamtat, [], 0
     if os.environ.get("GITHUB_OUTPUT"):
@@ -198,7 +202,7 @@ def main():
         start, slut = svensk_midnatt(idag), svensk_midnatt(idag + timedelta(days=2))
         t0, senast = time.monotonic(), None
         avbrutet = False
-        for z in ZONER:
+        for z in behov:
             if avbrutet:
                 fel.append(z)
                 continue
@@ -241,8 +245,10 @@ def main():
             svarade += 1
             if dagar is None:
                 zoner.pop(z, None)
+                ofria.add(z)
                 print(f"{z}: licensen är inte CC BY 4.0 med angiven rättighetshavare – zonen sparas inte och visas inte.")
                 continue
+            ofria.discard(z)
             gamla_dagar = zoner.get(z, {}).get("dagar", {})
             ny = {k: dagar.get(k) or gamla_dagar.get(k) for k in sorted(kvar) if dagar.get(k) or gamla_dagar.get(k)}
             if ny:
@@ -260,6 +266,8 @@ def main():
         print("Ingen zon har svarat – filen lämnas orörd.")
     else:
         data = {"hamtat": hamtat, "kalla": KALLA, "zoner": ordnade}
+        if ofria:
+            data["ofria"] = sorted(ofria)
         text = ("/* Skrivs automatiskt av skript/utland.py – ändra inte för hand. */\nwindow.UTLAND = "
                 + json.dumps(data, ensure_ascii=False, separators=(",", ":")) + ";\n")
         try:

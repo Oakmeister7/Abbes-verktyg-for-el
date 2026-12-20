@@ -32,7 +32,9 @@ jobs:
       - name: Lås upp datafilerna (bara i den här körningens arbetskopia – inget skrivs tillbaka)
         env:
           STATNYCKEL: ${{ secrets.STATNYCKEL }}
-        run: node skript/las.js upp
+        run: |
+          node skript/las.js upp
+          node skript/las.js upp utland.js
       # PROVDRIFT (från 1 dec 2026): körningen blir aldrig röd av en avvikelse. Domslutet står sist i loggen (raden KO DOMSLUT).
       # Byts till "skarpt" först efter att provveckans utfall lästs och Abbe sagt ja: då gör en avvikelse av klassen
       # "hard" körningen röd, och GitHub mejlar.

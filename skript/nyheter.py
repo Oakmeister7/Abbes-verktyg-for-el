@@ -240,12 +240,21 @@ def skriv_arkiv(poster, nu_iso):
     """Lägger rubriker från tidigare veckor i nyheter-arkiv.js (per vecka, måndagens datum som nyckel).
     Arkivet växer bara: en rubrik som en gång arkiverats ligger kvar i ARKIV_VECKOR veckor."""
     try:
-        t = open(ARKIV, encoding="utf-8").read()
-        ark = json.loads(t[t.index("{", t.index("window.")):t.rindex("}") + 1]).get("veckor", {})
-        if not isinstance(ark, dict):
-            ark = {}
-    except Exception:  # noqa: BLE001
+        with open(ARKIV, encoding="utf-8") as f:
+            t = f.read()
+        m = re.fullmatch(r"\s*(?:/\*.*?\*/\s*)?window\.NYHETER_ARKIV\s*=\s*(\{.*\})\s*;?\s*", t, re.S)
+        if not m:
+            raise ValueError("fel form på arkivet")
+        ark = json.loads(m.group(1))["veckor"]
+        if not isinstance(ark, dict) or not all(
+                datetime.strptime(v, "%Y-%m-%d").weekday() == 0 and isinstance(l, list)
+                and all(isinstance(p, dict) and p.get("id") for p in l) for v, l in ark.items()):
+            raise ValueError("fel form på veckor")
+    except FileNotFoundError:
         ark = {}
+    except Exception as e:  # noqa: BLE001
+        print(f"VARNING: nyheter-arkiv.js går inte att läsa ({type(e).__name__}) – arkivet lämnas orört.", file=sys.stderr)
+        return 0
     fore = json.dumps(ark, ensure_ascii=False, sort_keys=True)
     denna = vecka_mandag(nu_iso)
     for p in poster:
@@ -391,7 +400,7 @@ def main():
         if n:
             print("nyheter-arkiv.js: %d poster" % n)
     except Exception as e:  # noqa: BLE001 – arkivet får aldrig stoppa dagens rubriker
-        print("  arkivet kunde inte skrivas: %s" % e, file=sys.stderr)
+        print("VARNING: arkivet kunde inte skrivas: %s" % e, file=sys.stderr)
     for r in status:
         if not r["ok"]:
             print("  föll: %s – %s" % (r["id"], r["fel"]), file=sys.stderr)

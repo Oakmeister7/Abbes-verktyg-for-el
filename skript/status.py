@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Sista steget i "Uppdatera data": kontrollerar datafilerna och skriver status.js.
 
-1. Varje datafil (umm.js, ei.js, pris.js) kontrolleras. Är den trasig eller orimlig återställs den
+1. Varje datafil (umm.js, ei.js, pris.js, nyheter.js) kontrolleras. Är den trasig eller orimlig återställs den
    till senast publicerade version – en misslyckad körning får aldrig publicera halvfärdig data.
 2. Hämtar faktisk kärnkraftsproduktion i Sverige (Energy-Charts.info, data från ENTSO-E, CC BY 4.0).
    Fliken använder den för att stämma av Nord Pools avbrottsmeddelanden mot en oberoende källa.
@@ -9,9 +9,9 @@
 4. Priser i grannländerna (utland.js) är en sidokälla: kontrolleras och återställs som övriga, men läggs aldrig
    i "fel" – timkörningen blir aldrig röd av den, och sidan larmar inte överst (facit utland-6dec U7, U8).
 
-Stegens utfall kommer via miljövariablerna UTFALL_UMM, UTFALL_EI, UTFALL_PRIS, UTFALL_UTLAND ("success"/"failure").
+Stegens utfall kommer via miljövariablerna UTFALL_UMM, UTFALL_EI, UTFALL_PRIS, UTFALL_NYHETER, UTFALL_UTLAND ("success"/"failure").
 """
-import json, math, os, re, subprocess, sys, time, urllib.request
+import http.client, json, math, os, re, socket, ssl, subprocess, sys, time, urllib.error, urllib.request
 from datetime import date, datetime, time as klockslag, timedelta, timezone
 from zoneinfo import ZoneInfo
 
@@ -19,7 +19,7 @@ ROT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 UT = os.path.join(ROT, "status.js")
 NAMN = {"umm": "Nord Pool – driftmeddelanden", "ei": "Ei – Läget på elmarknaden",
         "pris": "Spotpris – elprisetjustnu.se", "produktion": "Faktisk kärnkraftsproduktion – Energy-Charts",
-        "utland": "Priser i grannländerna"}
+        "nyheter": "Nyhetsrubriker", "utland": "Priser i grannländerna"}
 OMR = ["SE1", "SE2", "SE3", "SE4"]
 SE = ZoneInfo("Europe/Stockholm")
 UMM_MIN_TOTAL = 1000          # Nord Pools arkiv har tiotusentals meddelanden – nästan tomt svar = fel hos källan
@@ -33,7 +33,13 @@ UMM_MAX_ANDEL_UTAN_EFFEKT = 0.2
 
 
 def las_js(fil):
-    t = open(os.path.join(ROT, fil), encoding="utf-8").read()
+    with open(os.path.join(ROT, fil), encoding="utf-8") as f:
+        t = f.read()
+    if fil == "nyheter.js":
+        m = re.fullmatch(r"\s*(?:/\*.*?\*/\s*)?window\.NYHETER\s*=\s*(\{.*\})\s*;?\s*", t, re.S)
+        if not m:
+            raise ValueError("fel form på nyheter.js")
+        return json.loads(m.group(1))
     return json.loads(t[t.index("{", t.index("window.")):t.rindex("}") + 1])
 
 
@@ -74,17 +80,7 @@ def kvartar_i_dygn(dag):
     return int((b - a) / timedelta(minutes=15))
 
 
-def publicerad(fil):
-    """Senast publicerade version av en datafil (git HEAD), eller None."""
-    try:
-        r = subprocess.run(["git", "-C", ROT, "show", "HEAD:" + fil], capture_output=True, text=True, timeout=30)
-        t = r.stdout
-        return json.loads(t[t.index("{", t.index("window.")):t.rindex("}") + 1]) if r.returncode == 0 else None
-    except Exception:  # noqa: BLE001
-        return None
-
-
-def kontroll_umm(d):
+def kontroll_umm(d, forra=None):
     for k in ("produktion", "overforing", "ovrigt"):
         if not isinstance(d.get(k), list):
             return f"{k} saknas"
@@ -101,7 +97,6 @@ def kontroll_umm(d):
         return "ofullständig hämtning"
     if total < UMM_MIN_TOTAL:
         return f"bara {total} meddelanden hos källan"
-    forra = (publicerad("umm.js") or {}).get("total")
     if isinstance(forra, int) and total < forra * UMM_MIN_ANDEL_AV_FORRA:
         return f"antalet meddelanden har rasat från {forra} till {total}"
     for m in d["produktion"] + d["overforing"]:
@@ -201,6 +196,29 @@ def kontroll_pris(d):
     return None
 
 
+def kontroll_nyheter(d):
+    hamtat = tid(d.get("hamtat"))
+    if hamtat is None or hamtat > datetime.now(timezone.utc) + timedelta(hours=1):
+        return "ogiltig hämtningstid"
+    kallor = d.get("kallor")
+    if not isinstance(kallor, list) or not kallor:
+        return "källor saknas"
+    for k in kallor:
+        if not isinstance(k, dict) or not isinstance(k.get("id"), str) or not k["id"] or not isinstance(k.get("ok"), bool):
+            return "källa med fel form"
+    if not any(k["ok"] for k in kallor):
+        return "ingen källa svarade"
+    if not isinstance(d.get("poster"), list):
+        return "poster saknas"
+    for p in d["poster"]:
+        if not isinstance(p, dict) or not all(isinstance(p.get(k), str) and p[k].strip() for k in ("id", "rubrik", "lank", "kalla", "kid")):
+            return "ofullständig nyhet"
+        # En ny rubrik från en listsida får sakna tid tills den har daterats.
+        if not re.match(r"^https?://\S+", p["lank"]) or (p.get("tid") is not None and tid(p["tid"]) is None):
+            return "ogiltig länk eller tid"
+    return None
+
+
 UTLAND_ZONER = ["DE-LU", "PL", "DK2", "LT", "DK1", "NO1", "FI"]
 
 
@@ -239,6 +257,21 @@ def aterstall(fil):
         os.remove(os.path.join(ROT, fil))
 
 
+def tillfalligt(e):
+    # HTTPError är också en URLError. T.ex. 404 ska inte döljas av ett tidigare värde.
+    if isinstance(e, urllib.error.HTTPError):
+        return e.code in (429, 500, 502, 503, 504)
+    return isinstance(e, (TimeoutError, socket.timeout, urllib.error.URLError, ConnectionError,
+                          http.client.HTTPException, ssl.SSLError))
+
+
+def farsk_matning(d):
+    if not isinstance(d, dict) or not tal(d.get("mw"), 0, 8000):
+        return False
+    t = tid(d.get("tid"))
+    return t is not None and -3600 <= time.time() - t.timestamp() <= 6 * 3600
+
+
 def karnkraft():
     if os.environ.get("SIMULERA_FEL") == "produktion":
         raise RuntimeError("simulerat fel")
@@ -247,20 +280,19 @@ def karnkraft():
     idag = datetime.now(SE).date()
     req = urllib.request.Request("https://api.energy-charts.info/public_power?country=se&start=%s&end=%s" % (idag - timedelta(days=1), idag),
                                  headers={"User-Agent": "abbes-verktyg-for-el (GitHub Actions, 1 gang/timme)"})
-    sista = None
     for i in range(3):
         try:
             with urllib.request.urlopen(req, timeout=40) as r:
                 d = json.loads(r.read().decode("utf-8"))
             break
         except Exception as e:  # noqa: BLE001
-            sista = e
+            # Svaret kan ha klippts av. Kvarstående avkodningsfel räknas som formatfel.
+            if i == 2 or not (tillfalligt(e) or isinstance(e, (json.JSONDecodeError, UnicodeDecodeError))):
+                raise
             time.sleep(8 * (i + 1))
-    else:
-        raise RuntimeError(f"gick inte att nå ({sista})")
     serie = next((p.get("data") for p in d.get("production_types", []) if str(p.get("name", "")).strip().lower() == "nuclear"), None)
     tider = d.get("unix_seconds") or []
-    if not serie or len(serie) != len(tider):
+    if not isinstance(serie, list) or not serie or not isinstance(tider, list) or len(serie) != len(tider):
         raise RuntimeError("oväntat format")
     for v, ts in zip(reversed(serie), reversed(tider)):
         if v is not None:
@@ -284,11 +316,15 @@ def main():
         gammal = {}
     gk = gammal.get("kallor", {})
     kallor, fel = {}, []
-    for kid, fil, kontroll in (("umm", "umm.js", kontroll_umm), ("ei", "ei.js", kontroll_ei), ("pris", "pris.js", kontroll_pris)):
+    # Git innehåller låsta filer. Jämför med senaste godkända total i den upplåsta statusfilen.
+    umm_total = gk.get("umm", {}).get("total")
+    for kid, fil, kontroll in (("umm", "umm.js", kontroll_umm), ("ei", "ei.js", kontroll_ei), ("pris", "pris.js", kontroll_pris),
+                               ("nyheter", "nyheter.js", kontroll_nyheter)):
         utfall = os.environ.get("UTFALL_" + kid.upper(), "success")
         orsak = "" if utfall == "success" else "hämtningen misslyckades"
         try:
-            brist = kontroll(las_js(fil))
+            d = las_js(fil)
+            brist = kontroll(d, umm_total) if kid == "umm" else kontroll(d)
         except FileNotFoundError:
             brist = "filen finns inte"
         except Exception as e:  # noqa: BLE001
@@ -299,6 +335,8 @@ def main():
             orsak = f"ny data underkändes ({brist})"
         ok = not orsak
         kallor[kid] = {"namn": NAMN[kid], "ok": ok, "senast_ok": nu if ok else gk.get(kid, {}).get("senast_ok"), "fel": orsak}
+        if kid == "umm":
+            kallor[kid]["total"] = d["total"] if ok else umm_total
         if not ok:
             fel.append(kid)
     faktisk = gammal.get("karnkraft_faktisk")
@@ -308,7 +346,8 @@ def main():
     except Exception as e:  # noqa: BLE001
         print(f"VARNING: faktisk kärnkraftsproduktion: {e}", file=sys.stderr)
         kallor["produktion"] = {"namn": NAMN["produktion"], "ok": False, "senast_ok": gk.get("produktion", {}).get("senast_ok"), "fel": str(e)[:120]}
-        fel.append("produktion")
+        if not tillfalligt(e) or not farsk_matning(faktisk):
+            fel.append("produktion")
     # Sidokälla: läggs aldrig i "fel", så timkörningen blir aldrig röd av den.
     # V3-5: utland.py skriver varv=ja/nej till GITHUB_OUTPUT; yml skickar det hit som UTLAND_VARV. Inget varv = förra statusen står kvar.
     if os.environ.get("UTLAND_VARV") == "nej" and isinstance(gk.get("utland"), dict):
