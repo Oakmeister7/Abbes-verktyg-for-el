@@ -38,6 +38,8 @@ FRI = "CC BY 4.0"
 KVART_S = 900
 SE = ZoneInfo("Europe/Stockholm")
 GRANS_MORGON = klockslag(12, 45)
+# Rimlighetsgränser per kvart, samma som pris.py: −600 till +6 000 EUR/MWh. Fångar fel enhet hos källan (Abbe 20 dec).
+EUR_MWH_MIN, EUR_MWH_MAX = -600.0, 6000.0
 TIMEOUT_S = 30
 MAX_VANTA_429 = 120     # längre Retry-After än så: varvet avbryts, nästa körning försöker igen
 TIDSGRANS_S = 330       # hela varvet får ta högst så här lång tid – timkörningens övriga data får aldrig vänta för länge
@@ -72,7 +74,8 @@ def giltig_dag(post, k):
         dag = datetime.strptime(k, "%Y-%m-%d").date()
     except (TypeError, ValueError):
         return False
-    return isinstance(post, dict) and ar_tal(post.get("eur_mwh")) and isinstance(post.get("n"), int) \
+    return isinstance(post, dict) and ar_tal(post.get("eur_mwh")) and EUR_MWH_MIN <= post["eur_mwh"] <= EUR_MWH_MAX \
+        and isinstance(post.get("n"), int) \
         and not isinstance(post.get("n"), bool) and post["n"] == kvartar_i_dygn(dag)
 
 
@@ -157,6 +160,11 @@ def tolka(svar, dagar):
                 continue
             ts = int(ts)
             if a <= ts < b and (ts - a) % KVART_S == 0:
+                # Allt eller inget: en orimlig kvart i dygnet underkänner zonen, som då behåller det den hade (V2-4).
+                # Kontrolleras före kvart[ts] = p, så att en dubblett av samma kvart inte kan dölja ett orimligt värde.
+                # Priset skrivs inte i meddelandet – loggen är publik.
+                if not (EUR_MWH_MIN <= p <= EUR_MWH_MAX):
+                    raise ValueError(f"orimligt pris {dag.isoformat()} (utanför {EUR_MWH_MIN:g} till {EUR_MWH_MAX:g} EUR/MWh)")
                 kvart[ts] = p
         if len(kvart) == kvartar_i_dygn(dag):
             # + 0.0 gör −0.0 till 0.0 (V3-6)
