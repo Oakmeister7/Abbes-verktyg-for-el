@@ -162,8 +162,14 @@ function kmdUpp(filer, alla) {
       fs.writeFileSync(p, klar); minne[f] = sha(klar);
       logg(f + ': upplåst');
     } catch (e) {
+      const orsak = String(e.message || e).slice(0, 80);
+      // Ett saknat arkiv skulle få nyheter.py att börja om från tomt.
+      if (f === 'nyheter-arkiv.js') {
+        logg('VARNING: ' + f + ' går inte att låsa upp (' + orsak + ') – arkivet ligger kvar låst.');
+        continue;
+      }
+      logg(f + ': går inte att låsa upp (' + orsak + ') – körs utan den');
       fs.unlinkSync(p);
-      logg(f + ': går inte att låsa upp (' + String(e.message || e).slice(0, 80) + ') – körs utan den');
     }
   }
   fs.writeFileSync(MINNE, JSON.stringify(minne));

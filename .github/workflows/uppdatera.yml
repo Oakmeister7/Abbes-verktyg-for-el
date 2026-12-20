@@ -26,7 +26,7 @@ concurrency:
 jobs:
   uppdatera:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 25
     env:
       SIMULERA_FEL: ${{ github.event.inputs.simulera_fel }}
     outputs:
@@ -110,6 +110,7 @@ jobs:
           UTFALL_UMM: ${{ steps.umm.outcome }}
           UTFALL_EI: ${{ steps.ei.outcome }}
           UTFALL_PRIS: ${{ steps.pris.outcome }}
+          UTFALL_NYHETER: ${{ steps.nyheter.outcome }}
           UTFALL_UTLAND: ${{ steps.utland.outcome }}
           UTLAND_VARV: ${{ steps.utland.outputs.varv }}
         run: python3 skript/status.py
