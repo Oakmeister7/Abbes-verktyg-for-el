@@ -205,7 +205,7 @@ UTLAND_ZONER = ["DE-LU", "PL", "DK2", "LT", "DK1", "NO1", "FI"]
 
 
 def kontroll_utland(d):
-    """Samma regler som utland.py: bara fria zoner (CC BY 4.0), minst 92 kvartar, inga dagar längre fram än i morgon."""
+    """Samma regler som utland.py: bara fria zoner (CC BY 4.0), dygnets alla kvartar, rimligt pris, inga dagar längre fram än i morgon."""
     if tid(d.get("hamtat")) is None:
         return "hamtat går inte att tolka"
     if tid(d["hamtat"]) > datetime.now(timezone.utc) + timedelta(hours=1):
@@ -225,7 +225,9 @@ def kontroll_utland(d):
             dt = datum(k) if re.match(r"^\d{4}-\d\d-\d\d$", str(k)) else None
             if dt is None or dt > imorgon:
                 return f"ogiltigt datum {z}"
-            if not isinstance(v, dict) or not tal(v.get("eur_mwh"), -1e6, 1e6) or not isinstance(v.get("n"), int) or isinstance(v.get("n"), bool) or v["n"] < 92:
+            # Samma gränser som utland.py och pris.py (−600 till +6 000 EUR/MWh), och n = dygnets alla kvartar (Abbe 20 dec).
+            if not isinstance(v, dict) or not tal(v.get("eur_mwh"), -600, 6000) or not isinstance(v.get("n"), int) or isinstance(v.get("n"), bool) \
+                    or v["n"] != kvartar_i_dygn(dt):
                 return f"ogiltigt pris {z} {k}"
     return None
 
