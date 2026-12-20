@@ -4,7 +4,7 @@
 Källa: Energy-Charts.info (Fraunhofer ISE), /price – ingen nyckel. Körs av GitHub Actions
 (.github/workflows/uppdatera.yml) efter prishämtningen, i ett eget steg som aldrig kan fälla körningen.
 Facit: test/utland-6dec/FACIT.md i det privata förrådet.
-Skriver window.UTLAND = { hamtat, kalla, zoner: { "DE-LU": { licens, dagar: { "ÅÅÅÅ-MM-DD": { eur_mwh, n } } }, … } }
+Skriver window.UTLAND = { hamtat, kalla, ofria, zoner: { "DE-LU": { licens, dagar: { "ÅÅÅÅ-MM-DD": { eur_mwh, n } } }, … } }
 
 Regler:
   * Bara zoner vars license_info börjar med "CC BY 4.0" och anger en rättighetshavare (text efter "from ") sparas.
@@ -103,7 +103,14 @@ def las_gammal(dagar_kvar):
         zoner[z] = {"licens": x["licens"], "dagar": dagar}
     hamtat = d.get("hamtat") if isinstance(d.get("hamtat"), str) else None
     ofria = d.get("ofria")
-    return hamtat, zoner, {z for z in ZONER if z not in zoner and isinstance(ofria, list) and z in ofria}
+    # Den gamla filen från vår källa saknar licenslistan. Frånvaro av en zon
+    # säger då inget om nätfel. Vänta på nästa ordinarie varv (B1–B3).
+    if isinstance(ofria, list):
+        return hamtat, zoner, {z for z in ZONER if z not in zoner and z in ofria}
+    if not zoner or d.get("kalla") == KALLA:
+        return hamtat, zoner, None
+    # En ofullständig fil utan källangivelse ger inget underlag för att hoppa över saknade zoner.
+    return hamtat, zoner, set()
 
 
 def behover(zoner, hamtat, nu_se, ofria):
@@ -122,7 +129,11 @@ def behover(zoner, hamtat, nu_se, ofria):
         nytt_fonster = h.tzinfo is None or h < grans
     except (AttributeError, ValueError):
         nytt_fonster = True
-    prova_licens = nytt_fonster and (not zoner or bool(saknar))
+    ordinarie_varv = bool(saknar) or (not zoner and nytt_fonster)
+    if ofria is None and not ordinarie_varv:
+        return []
+    prova_licens = nytt_fonster and ordinarie_varv
+    ofria = ofria or set()
     return [z for z in ZONER if z in saknar or (z not in zoner and (z not in ofria or prova_licens))]
 
 
@@ -191,6 +202,8 @@ def main():
     gammal_hamtat, gamla, ofria = las_gammal(kvar)
     zoner = {z: {"licens": v["licens"], "dagar": dict(v["dagar"])} for z, v in gamla.items()}
     behov = behover(zoner, gammal_hamtat, nu_se, ofria)
+    if ofria is None:
+        ofria = set()
 
     hamtat, fel, svarade = gammal_hamtat, [], 0
     if os.environ.get("GITHUB_OUTPUT"):
@@ -265,9 +278,8 @@ def main():
         # V2-2: utan svar (inga anrop, eller alla föll) rörs filen inte alls – ingen rensning, ingen omskrivning.
         print("Ingen zon har svarat – filen lämnas orörd.")
     else:
-        data = {"hamtat": hamtat, "kalla": KALLA, "zoner": ordnade}
-        if ofria:
-            data["ofria"] = sorted(ofria)
+        # Även [] skiljer ett nytt varv med t.ex. nätfel från det gamla filformatet.
+        data = {"hamtat": hamtat, "kalla": KALLA, "zoner": ordnade, "ofria": sorted(ofria)}
         text = ("/* Skrivs automatiskt av skript/utland.py – ändra inte för hand. */\nwindow.UTLAND = "
                 + json.dumps(data, ensure_ascii=False, separators=(",", ":")) + ";\n")
         try:
