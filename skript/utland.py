@@ -167,7 +167,7 @@ def tolka(svar, dagar):
         raise ValueError("svaret är inte ett objekt")
     licens = svar.get("license_info")
     licens = licens if isinstance(licens, str) else ""
-    if not licens and not svar.get("price"):
+    if not licens and not (isinstance(svar.get("price"), list) and svar["price"]):
         raise ValueError("svaret saknar både licens och priser")      # t.ex. {}: källan har inte svarat på frågan
     if not fri(licens):
         return licens, None
