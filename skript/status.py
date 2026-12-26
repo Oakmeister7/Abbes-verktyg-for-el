@@ -6,12 +6,15 @@
 2. Hämtar faktisk kärnkraftsproduktion i Sverige (Energy-Charts.info, data från ENTSO-E, CC BY 4.0).
    Fliken använder den för att stämma av Nord Pools avbrottsmeddelanden mot en oberoende källa.
 3. Skriver window.DATASTATUS = { korning, kallor: { id: { namn, ok, senast_ok, fel } }, karnkraft_faktisk }.
-4. Priser i grannländerna (utland.js) är en sidokälla: kontrolleras och återställs som övriga, men läggs aldrig
-   i "fel" – timkörningen blir aldrig röd av den, och sidan larmar inte överst (facit utland-6dec U7, U8).
+   Fältet larm är körningens minne: när fel med tålamod började, när Ei senast gick att nå och vilken dag larmet gick.
+4. Fel med tålamod: ligger Energy-Charts nere eller går Ei inte att nå blir körningen röd (mejl) först efter tre dygn,
+   och högst en gång per dag. Sidan visar felet direkt. Alla andra fel larmar genast (facit hamtning-26dec F6).
+5. Priser i grannländerna (utland.js) är en sidokälla: kontrolleras och återställs som övriga, men larmar
+   bara enligt punkt 4, när ingen zon har svarat på tre dygn. Sidan larmar inte överst (facit utland-6dec U7, U8).
 
 Stegens utfall kommer via miljövariablerna UTFALL_UMM, UTFALL_EI, UTFALL_PRIS, UTFALL_NYHETER, UTFALL_UTLAND ("success"/"failure").
 """
-import http.client, json, math, os, re, socket, ssl, subprocess, sys, time, urllib.error, urllib.request
+import http.client, json, math, os, re, socket, ssl, subprocess, sys, threading, time, urllib.error, urllib.request
 from datetime import date, datetime, time as klockslag, timedelta, timezone
 from zoneinfo import ZoneInfo
 
@@ -30,6 +33,8 @@ MW_MAX = 20000                # större än någon anläggning eller förbindels
 ORE_MIN, ORE_MAX = -1200, 12000
 UMM_MAX_UTAN_EFFEKT = 3       # samma regel som i umm.py
 UMM_MAX_ANDEL_UTAN_EFFEKT = 0.2
+TALAMOD = timedelta(hours=72)  # så länge får Energy-Charts eller Ei vara borta innan körningen blir röd
+PRODUKTION_MAX_S = 90         # hela hämtningen av produktionen, med alla försök
 
 
 def las_js(fil):
@@ -56,14 +61,14 @@ def tid(s):
         return None
     try:
         d = datetime.fromisoformat(m.group(1))
-    except ValueError:
+        zon = m.group(2)
+        if not zon or zon == "Z":
+            return d.replace(tzinfo=timezone.utc)
+        tecken = 1 if zon[0] == "+" else -1
+        siffror = zon[1:].replace(":", "")
+        return (d - tecken * timedelta(hours=int(siffror[:2]), minutes=int(siffror[2:]))).replace(tzinfo=timezone.utc)
+    except (ValueError, OverflowError):
         return None
-    zon = m.group(2)
-    if not zon or zon == "Z":
-        return d.replace(tzinfo=timezone.utc)
-    tecken = 1 if zon[0] == "+" else -1
-    siffror = zon[1:].replace(":", "")
-    return (d - tecken * timedelta(hours=int(siffror[:2]), minutes=int(siffror[2:]))).replace(tzinfo=timezone.utc)
 
 
 def datum(s):
@@ -260,16 +265,57 @@ def aterstall(fil):
 def tillfalligt(e):
     # HTTPError är också en URLError. T.ex. 404 ska inte döljas av ett tidigare värde.
     if isinstance(e, urllib.error.HTTPError):
-        return e.code in (429, 500, 502, 503, 504)
+        return e.code in (429, 500, 502, 503, 504, 520, 521, 522, 523, 524)
     return isinstance(e, (TimeoutError, socket.timeout, urllib.error.URLError, ConnectionError,
                           http.client.HTTPException, ssl.SSLError))
 
 
-def farsk_matning(d):
-    if not isinstance(d, dict) or not tal(d.get("mw"), 0, 8000):
-        return False
-    t = tid(d.get("tid"))
-    return t is not None and -3600 <= time.time() - t.timestamp() <= 6 * 3600
+def med_tidsgrans(f, sekunder):
+    """Kör f men väntar högst så här länge. En källa som skickar några få byte i taget utlöser aldrig anslutningens egen tidsgräns."""
+    svar = {}
+
+    def kor():
+        try:
+            svar["varde"] = f()
+        except Exception as e:  # noqa: BLE001
+            svar["fel"] = e
+    t = threading.Thread(target=kor, daemon=True)
+    t.start()
+    t.join(sekunder)
+    if "fel" in svar:
+        raise svar["fel"]
+    if "varde" not in svar:
+        raise TimeoutError(f"inget helt svar inom {sekunder} s")
+    return svar["varde"]
+
+
+def larm_med_talamod(gammalt, nere, kallor, ei_kontakt, nu):
+    """Vilka av källorna i nere som ska göra körningen röd nu, och minnet till nästa körning (facit hamtning-26dec F6)."""
+    def las(x):
+        t = tid(x)
+        return t if t is not None and t <= nu else None
+
+    def skriv(t):
+        return t.strftime("%Y-%m-%dT%H:%M:%SZ")
+    gammalt = gammalt if isinstance(gammalt, dict) else {}
+    forr = gammalt.get("sedan") if isinstance(gammalt.get("sedan"), dict) else {}
+    kontakt = nu if ei_kontakt == "ja" else las(gammalt.get("ei_kontakt"))
+    sedan = {}
+    for k in nere:
+        # Ei:s senast_ok flyttas fram även när bara den sparade rapporten godtogs. Därför gäller senaste kontakten före den.
+        svarade = (kontakt or las(forr.get(k)) or las(kallor[k].get("senast_ok"))) if k == "ei" else las(kallor[k].get("senast_ok"))
+        sedan[k] = max([t for t in (svarade, las(forr.get(k))) if t], default=nu)
+    idag = nu.astimezone(SE).date()
+    mejl = datum(gammalt.get("mejl"))
+    if mejl and mejl > idag:
+        mejl = None
+    larma = [k for k in nere if nu - sedan[k] >= TALAMOD] if mejl != idag else []
+    minne = {"sedan": {k: skriv(t) for k, t in sedan.items()}}
+    if kontakt:
+        minne["ei_kontakt"] = skriv(kontakt)
+    if larma or mejl:
+        minne["mejl"] = (idag if larma else mejl).isoformat()
+    return larma, minne
 
 
 def karnkraft():
@@ -309,13 +355,15 @@ def karnkraft():
 
 
 def main():
-    nu = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    nu_tid = datetime.now(timezone.utc)
+    nu = nu_tid.strftime("%Y-%m-%dT%H:%M:%SZ")
     try:
         gammal = las_js("status.js")
     except Exception:  # noqa: BLE001
         gammal = {}
-    gk = gammal.get("kallor", {})
-    kallor, fel = {}, []
+    gk = gammal.get("kallor")
+    gk = {k: v for k, v in gk.items() if isinstance(v, dict)} if isinstance(gk, dict) else {}
+    kallor, fel, nere = {}, [], []      # nere = fel med tålamod
     # Git innehåller låsta filer. Jämför med senaste godkända total i den upplåsta statusfilen.
     umm_total = gk.get("umm", {}).get("total")
     for kid, fil, kontroll in (("umm", "umm.js", kontroll_umm), ("ei", "ei.js", kontroll_ei), ("pris", "pris.js", kontroll_pris),
@@ -338,17 +386,17 @@ def main():
         if kid == "umm":
             kallor[kid]["total"] = d["total"] if ok else umm_total
         if not ok:
-            fel.append(kid)
+            # Ei gick inte att nå, och den sparade rapporten är för gammal men hel: tålamod. Allt annat larmar genast.
+            (nere if kid == "ei" and not brist and os.environ.get("EI_KONTAKT") == "nej" else fel).append(kid)
     faktisk = gammal.get("karnkraft_faktisk")
     try:
-        faktisk = karnkraft()
+        faktisk = med_tidsgrans(karnkraft, PRODUKTION_MAX_S)
         kallor["produktion"] = {"namn": NAMN["produktion"], "ok": True, "senast_ok": nu, "fel": ""}
     except Exception as e:  # noqa: BLE001
         print(f"VARNING: faktisk kärnkraftsproduktion: {e}", file=sys.stderr)
         kallor["produktion"] = {"namn": NAMN["produktion"], "ok": False, "senast_ok": gk.get("produktion", {}).get("senast_ok"), "fel": str(e)[:120]}
-        if not tillfalligt(e) or not farsk_matning(faktisk):
-            fel.append("produktion")
-    # Sidokälla: läggs aldrig i "fel", så timkörningen blir aldrig röd av den.
+        nere.append("produktion")
+    # Sidokälla: larmar bara när ingen zon har svarat på tre dygn.
     # V3-5: utland.py skriver varv=ja/nej till GITHUB_OUTPUT; yml skickar det hit som UTLAND_VARV. Inget varv = förra statusen står kvar.
     if os.environ.get("UTLAND_VARV") == "nej" and isinstance(gk.get("utland"), dict):
         kallor["utland"] = gk["utland"]
@@ -370,7 +418,17 @@ def main():
             orsak = "filen finns inte"
         # senast_ok = tiden för senaste varv där minst en zon svarade (UTLAND.hamtat), inte körningens tid (V3-5).
         kallor["utland"] = {"namn": NAMN["utland"], "ok": not orsak, "senast_ok": hamtat_ut or gk.get("utland", {}).get("senast_ok"), "fel": orsak}
-    data = {"korning": nu, "kallor": kallor, "karnkraft_faktisk": faktisk}
+    if not kallor["utland"].get("ok"):
+        nere.append("utland")
+    if os.environ.get("SIMULERA_FEL") == "produktion":
+        # Larmar genast, så att larmet går att prova för hand. Minnet ändras inte.
+        larma, larm = ["produktion"], gammal.get("larm") or {}
+    else:
+        larma, larm = larm_med_talamod(gammal.get("larm"), nere, kallor, os.environ.get("EI_KONTAKT"), nu_tid)
+        if nere:
+            print("Fel med tålamod:", ", ".join(f"{k} (svarade senast {larm['sedan'][k]})" for k in nere), "– larmar nu." if larma else "– larmar inte den här gången.")
+    fel += larma
+    data = {"korning": nu, "kallor": kallor, "karnkraft_faktisk": faktisk, "larm": larm}
     with open(UT, "w", encoding="utf-8") as f:
         f.write("/* Skrivs automatiskt av skript/status.py vid varje körning – ändra inte för hand. */\nwindow.DATASTATUS = "
                 + json.dumps(data, ensure_ascii=False, separators=(",", ":")) + ";\n")

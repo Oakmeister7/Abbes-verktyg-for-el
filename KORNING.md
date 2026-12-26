@@ -103,7 +103,7 @@ Adresserna i tabellen är de som hämtas (listan i `PRIVAT/kallor/hamta.py` ska 
 | bixia | Bixia | https://bixia.se/privat/elavtal/elsituationen-just-nu | månad | Alltid `status: "månadsprognos"`. |
 | skekraft | Skellefteå Kraft | https://www.skekraft.se/privat/elavtal/aktuellt-pa-elmarknaden/ | månad | Alltid `status: "månadsprognos"`. Använd bara avsnittet under "Elprisprognos för <månad>". Längre ner på sidan står en äldre, odaterad text som inte ska användas. |
 | goteborg | Göteborg Energi | https://www.goteborgenergi.se/privat/elavtal/elpriser | vecka | Sidan har rubriken "Energimarknadsrapporten vecka NN", ofta utan text under (rapporten är en film) och med siffror bara i diagram. Finns bara rubriken: `status: "ej_läsbar"` och `gäller_vecka: "okänt"` – rubrikens veckonummer räcker inte. |
-| oresundskraft | Öresundskraft | https://oresundskraft.se/energikompassen/elmarknaden-just-nu/ | vecka | |
+| oresundskraft | Öresundskraft | https://www.oresundskraft.se/energikompassen/elmarknaden-just-nu/ | vecka | |
 | malarenergi | Mälarenergi | https://www.malarenergi.se/foretag/elavtal-foretag/prognoser-for-elpriset/ | vecka | Sidan anger ofta varken vecka eller datum (steg 4.3). Saknas analystext: `"ej_läsbar"`. |
 
 `window.VECKOANALYS_KALLOR` i `veckoanalys.js` ska alltid innehålla exakt dessa 11 källor i den här ordningen. `avancerad.källor` ska ha en post per källa i samma ordning.

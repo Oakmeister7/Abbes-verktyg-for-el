@@ -15,6 +15,7 @@ Regler:
   * Bara i dag och i morgon sparas. Äldre dagar rensas.
   * Hämtar bara zoner som saknar ett dygn. För ofria zoner sparas bara zonkoden för nästa licenskontroll.
     Högst ett varv per körning, zonerna i fast ordning, minst 31 s mellan anropen (källans gräns: 2 per minut).
+    Ligger källan nere (tre zoner i rad utan kontakt och ingen som svarat) avbryts varvet direkt.
     Vid 429 väntas max(Retry-After, pausen), högst tre försök per zon; tredje 429 eller Retry-After över 120 s avbryter varvet.
     Tidsgränsen för hela varvet (TIDSGRANS_S, 330 s) går före: skulle nästa anrop eller väntan passera den avbryts varvet,
     också före ett tredje 429-försök (timkörningen får aldrig tappa annan data). Saknas Retry-After eller är den inte
@@ -26,7 +27,7 @@ Miljövariabler (för prov): UTLAND_BAS (bas-URL), UTLAND_NU (ISO-tid i stället
 UTLAND_PAUS (sekunder mellan anropen, förval 31). Läser och skriver utland.js i arbetsmappen.
 Till status.py (V3-5): finns GITHUB_OUTPUT skrivs raden varv=ja när ett varv börjar och varv=nej när inget behövs.
 """
-import json, math, os, sys, time, urllib.error, urllib.parse, urllib.request
+import http.client, json, math, os, sys, time, urllib.error, urllib.parse, urllib.request
 from datetime import datetime, time as klockslag, timedelta, timezone
 from zoneinfo import ZoneInfo
 
@@ -43,11 +44,19 @@ EUR_MWH_MIN, EUR_MWH_MAX = -600.0, 6000.0
 TIMEOUT_S = 30
 MAX_VANTA_429 = 120     # längre Retry-After än så: varvet avbryts, nästa körning försöker igen
 TIDSGRANS_S = 330       # hela varvet får ta högst så här lång tid – timkörningens övriga data får aldrig vänta för länge
+MAX_RAKA_FEL = 3        # så många zoner i rad utan kontakt, och ingen som svarat: källan ligger nere och varvet avbryts
 UA = "abbes-verktyg-for-el (GitHub Actions, grannlandspriser, hogst 1 varv/timme)"
 
 
 class ForMangaAnrop(Exception):
     pass
+
+
+def natfel(e):
+    """Källan gick inte att nå eller svarade med serverfel (5xx). Ett svar med fel innehåll räknas inte."""
+    if isinstance(e, urllib.error.HTTPError):
+        return e.code >= 500
+    return isinstance(e, (OSError, http.client.HTTPException))
 
 
 def ar_tal(x):
@@ -158,6 +167,8 @@ def tolka(svar, dagar):
         raise ValueError("svaret är inte ett objekt")
     licens = svar.get("license_info")
     licens = licens if isinstance(licens, str) else ""
+    if not licens and not (isinstance(svar.get("price"), list) and svar["price"]):
+        raise ValueError("svaret saknar både licens och priser")      # t.ex. {}: källan har inte svarat på frågan
     if not fri(licens):
         return licens, None
     if str(svar.get("unit", "")).replace(" ", "").lower() != "eur/mwh":
@@ -214,7 +225,7 @@ def main():
     else:
         start, slut = svensk_midnatt(idag), svensk_midnatt(idag + timedelta(days=2))
         t0, senast = time.monotonic(), None
-        avbrutet = False
+        avbrutet, raka_fel = False, 0
         for z in behov:
             if avbrutet:
                 fel.append(z)
@@ -231,7 +242,7 @@ def main():
                         time.sleep(kvarvarande)
                 try:
                     svar = hamta(bas, z, start, slut)
-                    senast = time.monotonic()
+                    senast, raka_fel = time.monotonic(), 0
                     break
                 except ForMangaAnrop as e:
                     senast = time.monotonic()
@@ -245,6 +256,10 @@ def main():
                 except Exception as e:  # noqa: BLE001
                     senast = time.monotonic()
                     print(f"VARNING: {z} gick inte att hämta ({type(e).__name__}: {str(e)[:80]})", file=sys.stderr)
+                    raka_fel = raka_fel + 1 if natfel(e) else 0
+                    if raka_fel >= MAX_RAKA_FEL and not svarade:
+                        print(f"VARNING: {raka_fel} zoner i rad utan kontakt – källan verkar ligga nere, resten provas nästa körning.", file=sys.stderr)
+                        avbrutet = True
                     break
             if svar is None:
                 fel.append(z)

@@ -280,7 +280,7 @@ def kontroll_umm():
             senaste[mid] = m
     rakarn = []
     for m in senaste.values():
-        if m.get("isOutdated") or m.get("cancellationReason"):
+        if umm.installt(m):
             continue
         for falt in ("generationUnits", "productionUnits"):
             for g in m.get(falt) or []:
@@ -309,7 +309,7 @@ def kontroll_umm():
                            "lika": sorted((r["enhet"], r["ej_tillg"], r["start"], r["stopp"]) for r in rakarn) == sorted((r["enhet"], r["ej_tillg"], r["start"], r["stopp"]) for r in filkarn)})
     # Överföring mellan svenska elområden som pågår just nu, ur rådatan.
     for m in senaste.values():
-        if m.get("isOutdated") or m.get("cancellationReason"):
+        if umm.installt(m):
             continue
         for t in m.get("transmissionUnits") or []:
             par = (t.get("inAreaName"), t.get("outAreaName"))

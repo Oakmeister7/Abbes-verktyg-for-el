@@ -26,7 +26,8 @@ concurrency:
 jobs:
   uppdatera:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    # Källornas egna tidsgränser nedan ryms i den här, med plats för publiceringen (sex försök).
+    timeout-minutes: 45
     env:
       SIMULERA_FEL: ${{ github.event.inputs.simulera_fel }}
     outputs:
@@ -77,16 +78,19 @@ jobs:
       - name: Nord Pool – driftmeddelanden (umm.js)
         id: umm
         continue-on-error: true
+        timeout-minutes: 8
         run: python3 skript/umm.py umm.js
 
       - name: Ei – Läget på elmarknaden (ei.js)
         id: ei
         continue-on-error: true
+        timeout-minutes: 5
         run: python3 skript/ei.py ei.js
 
       - name: Spotpris idag och imorgon (pris.js)
         id: pris
         continue-on-error: true
+        timeout-minutes: 6
         run: python3 skript/pris.py
 
       # Priser i grannländerna (Energy-Charts). Sidokälla: faller steget ligger förra utland.js kvar och övrig data påverkas inte.
@@ -102,13 +106,16 @@ jobs:
       - name: Nyhetsrubriker (nyheter.js)
         id: nyheter
         continue-on-error: true
+        timeout-minutes: 5
         run: python3 skript/nyheter.py
 
+      # Steget har ingen egen tidsgräns: faller det publiceras ingenting. Skriptet begränsar själv hur länge det väntar på källan.
       - name: Kontrollera datafilerna, stäm av mot faktisk produktion och skriv status.js
         id: status
         env:
           UTFALL_UMM: ${{ steps.umm.outcome }}
           UTFALL_EI: ${{ steps.ei.outcome }}
+          EI_KONTAKT: ${{ steps.ei.outputs.kontakt }}
           UTFALL_PRIS: ${{ steps.pris.outcome }}
           UTFALL_NYHETER: ${{ steps.nyheter.outcome }}
           UTFALL_UTLAND: ${{ steps.utland.outcome }}
@@ -160,23 +167,23 @@ jobs:
           if [ -f skript/korningsnyckel-publik.pem ]; then cp skript/korningsnyckel-publik.pem /tmp/ny/korningsnyckel-publik.pem; fi
           # Lägg alltid de nya datafilerna ovanpå senaste main. Då kan det aldrig bli en krock,
           # även om något annat publicerats medan körningen gick.
-          for i in 1 2 3; do
-            git fetch -q origin main
-            git reset -q --hard origin/main
+          # Ett nätfel får inte kosta timmens data (hände 18 dec): hämta, lägg ovanpå och skicka provas om, högst sex gånger.
+          for i in 1 2 3 4 5 6; do
+            if [ "$i" != 1 ]; then echo "Försök $i av 6 om 20 s."; sleep 20; fi
+            if ! timeout 60 git fetch -q origin main || ! git reset -q --hard origin/main; then continue; fi
             cp /tmp/ny/*.js .
             # Sista spärren: en olåst datafil får aldrig publiceras.
             node skript/las.js kontroll
             # utland.js får aldrig stoppa övrig data: faller kontrollen läggs den publicerade tillbaka (eller filen utelämnas).
             if [ -f utland.js ] && ! node skript/las.js kontroll utland.js; then git checkout -- utland.js 2>/dev/null || rm -f utland.js; fi
-            git add umm.js ei.js pris.js status.js nyheter.js nyheter-arkiv.js 2>/dev/null || true
-            # utland.js för sig: finns den inte än (före första hämtningen) får raden ovan inte sluta lägga till de andra.
-            if [ -f utland.js ]; then git add utland.js; fi
+            # En i taget: saknas någon fil får det inte hindra att de andra läggs till.
+            for f in umm.js ei.js pris.js status.js nyheter.js nyheter-arkiv.js utland.js; do if [ -f "$f" ]; then git add "$f"; fi; done
             if [ -f /tmp/ny/korningsnyckel-publik.pem ]; then cp /tmp/ny/korningsnyckel-publik.pem skript/korningsnyckel-publik.pem; git add skript/korningsnyckel-publik.pem; fi
             if git diff --cached --quiet; then echo "Ingen ändring."; exit 0; fi
             git commit -q -m "Data: uppdatering $(date -u +%Y-%m-%dT%H:%MZ)"
-            git push -q origin HEAD:main && exit 0
-            sleep 10
+            if timeout 60 git push -q origin HEAD:main; then exit 0; fi
           done
+          echo "Publiceringen gick inte igenom."
           exit 1
 
       - name: Markera körningen som misslyckad om en källa föll
@@ -191,7 +198,10 @@ jobs:
       - name: Larm om någon fil i roten ligger olåst
         if: always()
         run: |
-          git fetch -q origin main
+          for i in 1 2 3; do
+            if git fetch -q origin main; then break; fi
+            if [ "$i" = 3 ]; then echo "VARNING: main gick inte att hämta – den version som är känd här kontrolleras."; else sleep 10; fi
+          done
           fel=""
           for f in $(git ls-tree --name-only origin/main | grep '\.js$'); do
             git show "origin/main:$f" > /tmp/larm.js
@@ -211,7 +221,12 @@ jobs:
         env:
           RENSAD_ROT: fe8fb6b023e6a9dd7d04b24ad56c5b902dfd46ea
         run: |
-          git fetch -q --unshallow origin main 2>/dev/null || git fetch -q origin main
+          for i in 1 2 3; do
+            if [ "$(git rev-parse --is-shallow-repository)" = "true" ]; then hel="--unshallow"; else hel=""; fi
+            if git fetch -q $hel origin main; then break; fi
+            if [ "$i" = 3 ]; then echo "VARNING: historiken gick inte att hämta."; else sleep 10; fi
+          done
+          if [ "$(git rev-parse --is-shallow-repository)" != "false" ]; then echo "Historiken kunde inte kontrolleras den här gången. Nästa körning provar igen."; exit 0; fi
           rotter=$(git rev-list --max-parents=0 origin/main | tr '\n' ' ' | sed 's/ $//')
           if [ "$rotter" != "$RENSAD_ROT" ]; then echo "GAMMAL HISTORIK PÅ MAIN: startpunkten är inte den rensade ($rotter)"; exit 1; fi
           grans=$(git log -1 --format=%at "$RENSAD_ROT")
