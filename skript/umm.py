@@ -34,6 +34,14 @@ MIN_ANDEL_IGENKANDA = 0.5
 MAX_UTAN_EFFEKT = 3
 MAX_ANDEL_UTAN_EFFEKT = 0.2
 MAX_LANGD_DAGAR_TYP5 = 365
+# eventStatus hos Nord Pool: 1 = gäller, 3 = inställt (manualen 2024-11-19 känner bara "Active" och "Cancelled").
+STATUS_GALLER, STATUS_INSTALLT = 1, 3
+# Så många meddelanden får fattas jämfört med källans "total" (arkivet kan ändras medan sidorna hämtas).
+MAX_FATTAS = 10
+# Kanariefågel: hela arkivet ska innehålla reaktorerna och snitten söderut. Saknas någon har källan bytt namn, kod eller form,
+# och sidan skulle säga att allt går. Lägst 2026-12-26: 118 per reaktor och 396 per snitt.
+KANARIE_REAKTORER, KANARIE_REAKTOR_MIN = ("F1", "F2", "F3", "R3", "R4", "O3"), 30
+KANARIE_SNITT, KANARIE_SNITT_MIN = (("SE1", "SE2"), ("SE2", "SE3"), ("SE3", "SE4")), 100
 
 
 def hamta(path, params=None, forsok=3):
@@ -110,6 +118,42 @@ def kant_format(m):
     return False
 
 
+def installt(m):
+    """Meddelandet gäller inte: ersatt eller inställt. Nord Pool fyller inte alltid i orsaken till att det ställts in."""
+    return bool(m.get("isOutdated") or m.get("cancellationReason") or m.get("eventStatus") in (STATUS_INSTALLT, str(STATUS_INSTALLT)))
+
+
+def reaktor(namn):
+    r = re.search(r"(forsmark|ringhals|oskarshamn)\D*(\d)", "" if namn is None else str(namn), re.I)
+    return r.group(1)[0].upper() + r.group(2) if r else None
+
+
+def kanarie(meddelanden):
+    """Vilka reaktorer och snitt som saknas (eller nästan saknas) i hela arkivet. Tom lista = allt finns."""
+    def hel(enhet):
+        return any(isinstance(p, dict) and p.get("eventStart") and p.get("eventStop")
+                   and isinstance(p.get("unavailableCapacity"), (int, float)) and not isinstance(p["unavailableCapacity"], bool)
+                   for p in enhet.get("timePeriods") or [])
+    antal = {}
+    for m in meddelanden:
+        if installt(m):
+            continue
+        traff = set()
+        for falt in ("generationUnits", "productionUnits"):
+            for g in m.get(falt) or []:
+                if str(g.get("fuelType")) == "14" and g.get("areaEic") in OMRADEN and hel(g):
+                    traff.add(reaktor(g.get("productionUnitName")) or reaktor(g.get("name")))
+        for g in m.get("transmissionUnits") or []:
+            # Sidan läser namnen. De räknas bara om de stämmer med områdeskoderna, så att en omkastad riktning upptäcks.
+            namn = (g.get("inAreaName"), g.get("outAreaName"))
+            if hel(g) and namn == (OMRADEN.get(g.get("inAreaEic")), OMRADEN.get(g.get("outAreaEic"))):
+                traff.add(namn)
+        for x in traff:
+            antal[x] = antal.get(x, 0) + 1
+    return ["%s (%d)" % (r, antal.get(r, 0)) for r in KANARIE_REAKTORER if antal.get(r, 0) < KANARIE_REAKTOR_MIN] \
+        + ["%s→%s (%d)" % (*s, antal.get(s, 0)) for s in KANARIE_SNITT if antal.get(s, 0) < KANARIE_SNITT_MIN]
+
+
 def main():
     nu = datetime.now(timezone.utc)
     slut = nu + timedelta(days=FONSTER_DAGAR)
@@ -127,6 +171,19 @@ def main():
 
     alla, skip, total = {}, 0, None
     igenkanda = 0
+
+    def lagg_till(items):
+        """Senaste versionen av varje meddelande. Returnerar hur många poster som har känt format."""
+        kanda = 0
+        for m in items:
+            mid = m.get("messageId") if isinstance(m, dict) else None
+            if not ((isinstance(mid, str) and mid.strip()) or (type(mid) is int and mid > 0)):
+                continue
+            if kant_format(m):
+                kanda += 1
+            if mid not in alla or (m.get("version") or 0) > (alla[mid].get("version") or 0):
+                alla[mid] = m
+        return kanda
     while True:
         d = hamta("/messages", {"Areas": list(OMRADEN), "Limit": SIDA, "Skip": skip})
         if not isinstance(d, dict) or not isinstance(d.get("items"), list):
@@ -134,17 +191,16 @@ def main():
             sys.exit(1)
         items = d["items"]
         total = d.get("total", total)
-        for m in items:
-            mid = m.get("messageId") if isinstance(m, dict) else None
-            if not ((isinstance(mid, str) and mid.strip()) or (type(mid) is int and mid > 0)):
-                continue
-            if kant_format(m):
-                igenkanda += 1
-            if mid not in alla or (m.get("version") or 0) > (alla[mid].get("version") or 0):
-                alla[mid] = m
+        igenkanda += lagg_till(items)
         skip += len(items)
         if not items or skip >= (total or 0) or skip > MAX_SKIP:
             break
+    # Nyast ligger först. Ett meddelande som kommit eller uppdaterats under hämtningen hamnar på första sidan: läs den en gång till.
+    # Den räknas inte i "hamtade". Går den inte att läsa är resten ändå komplett.
+    try:
+        lagg_till(hamta("/messages", {"Areas": list(OMRADEN), "Limit": SIDA, "Skip": 0}, forsok=1)["items"])
+    except Exception as e:  # noqa: BLE001
+        print(f"VARNING: första sidan gick inte att läsa en gång till ({type(e).__name__}).", file=sys.stderr)
     print(f"Hämtade {skip} av total {total}, unika meddelanden {len(alla)}")
     if not isinstance(total, int) or isinstance(total, bool) or skip < total:
         # Ofullständig hämtning: skriv inte över umm.js med halv data. Workflow markeras som misslyckad.
@@ -159,6 +215,21 @@ def main():
     if igenkanda < skip * MIN_ANDEL_IGENKANDA:
         print(f"FEL: bara {igenkanda} av {skip} meddelanden har användbart messageId och känt format – skriver inte.", file=sys.stderr)
         sys.exit(1)
+
+    # Samma sida skickad flera gånger räknas som hämtad men ger färre unika meddelanden. Poster utan användbart id räknas som fattade.
+    fattas = total - len(alla)
+    if fattas > MAX_FATTAS:
+        print(f"FEL: {fattas} av {total} meddelanden fattas (upprepade eller utan id) – skriver inte.", file=sys.stderr)
+        sys.exit(1)
+    if fattas > 0:
+        print(f"VARNING: {fattas} av {total} meddelanden fattas – arkivet kan ha ändrats under hämtningen.", file=sys.stderr)
+    saknas = kanarie(alla.values())
+    if saknas:
+        print(f"FEL: för få meddelanden om {', '.join(saknas)} – Nord Pool kan ha bytt namn eller format. Skriver inte.", file=sys.stderr)
+        sys.exit(1)
+    okand_status = sum(1 for m in alla.values() if m.get("eventStatus") not in (None, STATUS_GALLER, STATUS_INSTALLT))
+    if okand_status:
+        print(f"VARNING: {okand_status} meddelanden har en okänd eventStatus – de räknas som gällande.", file=sys.stderr)
 
     utan_effekt, antal_perioder = [], [0]
 
@@ -180,7 +251,7 @@ def main():
 
     produktion, overforing, ovrigt, slutade, typ5_alla, r13_fel = [], [], [], [], [], []
     for m in alla.values():
-        if m.get("isOutdated") or m.get("cancellationReason"):
+        if installt(m):
             continue
         bas = {
             "id": m.get("messageId"), "version": m.get("version"),
@@ -276,10 +347,6 @@ def main():
             raise r13_fel[0]
         from zoneinfo import ZoneInfo
         se = ZoneInfo("Europe/Stockholm")
-
-        def reaktor(namn):
-            r = re.search(r"(forsmark|ringhals|oskarshamn)\D*(\d)", "" if namn is None else str(namn), re.I)
-            return r.group(1)[0].upper() + r.group(2) if r else None
 
         def dag(d):   # R12: 00:00 svensk tid räknas till föregående dag
             d = d.astimezone(se)

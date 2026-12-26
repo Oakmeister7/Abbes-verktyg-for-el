@@ -22,7 +22,7 @@ def hamta(url, binar=False, forsok=3):
         raise RuntimeError("simulerat fel")
     for i in range(forsok):
         try:
-            with OPENER.open(urllib.request.Request(url, headers=UA), timeout=60) as r:
+            with OPENER.open(urllib.request.Request(url, headers=UA), timeout=25) as r:
                 b = r.read()
                 return b if binar else b.decode("utf-8", errors="replace")
         except Exception as e:  # noqa: BLE001
@@ -55,6 +55,24 @@ def fel(msg):
     sys.exit(1)
 
 
+def kontakt(ja):
+    """Talar om för status.py om Ei gick att nå. Då kan larmet skilja ett avbrott hos Ei från ett formatfel."""
+    if os.environ.get("GITHUB_OUTPUT"):
+        with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
+            f.write("kontakt=%s\n" % ("ja" if ja else "nej"))
+
+
+def befintlig_publicerad():
+    """Den sparade rapportens datum, eller None om filen saknas, är trasig eller är daterad mer än ett dygn framåt."""
+    try:
+        t = open(UT, encoding="utf-8").read()
+        g = json.loads(t[t.index("{"):t.rindex("}") + 1])
+        pub = datetime.strptime(g["publicerad"], "%Y-%m-%d").replace(tzinfo=timezone.utc)
+        return pub if pub <= datetime.now(timezone.utc) + timedelta(days=1) else None
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def befintlig_alder_dagar():
     try:
         t = open(UT, encoding="utf-8").read()
@@ -67,18 +85,22 @@ def befintlig_alder_dagar():
 
 def main():
     def ej_nadd(vad, e):
+        kontakt(False)
         alder, vnr_g = befintlig_alder_dagar()
         if alder is not None and alder <= MAX_ALDER_DAGAR:
             print(f"VARNING: {vad} gick inte att nå ({e}). Befintlig rapport (vecka {vnr_g}, {alder} dagar) är fortfarande aktuell – inget fel.")
             sys.exit(0)
         fel(f"{vad} gick inte att nå ({e}) och befintlig rapport är {alder} dagar gammal")
 
+    kontakt(False)      # gäller om steget avbryts av sin tidsgräns medan det väntar på Ei
     try:
         lista = hamta(LISTA)
     except Exception as e:  # noqa: BLE001
         ej_nadd("Ei:s listsida", e)
+    kontakt(True)       # sista raden gäller: det skrivs "nej" igen medan rapportsidan hämtas
     # Alla rapportlänkar på listsidan – den med senaste datum gäller, oavsett i vilken ordning sidan listar dem.
-    lankar = list(re.finditer(r'href="([^"]*/(\d{4})-(\d{2})-(\d{2})-laget-pa-elmarknaden---vecka-(\d{1,2})-(\d{4}))"', lista))
+    # Antalet bindestreck före "vecka" varierar (hände vecka 28 2026). En rapport för två veckor ("vecka-51-52-2026") räknas som den senare.
+    lankar = list(re.finditer(r'href="([^"]*/(\d{4})-(\d{2})-(\d{2})-laget-pa-elmarknaden-+vecka-(?:\d{1,2}-)?(\d{1,2})-(\d{4}))"', lista))
     if not lankar:
         fel("hittade ingen veckorapport på listsidan")
     # Senaste datum; ligger två rapporter på samma dag gäller den med senaste år och vecka.
@@ -89,14 +111,27 @@ def main():
         fel("rapportlänkens datum går inte att tolka")
     if pub_datum > datetime.now(timezone.utc) + timedelta(days=1):
         fel("rapportlänkens datum ligger i framtiden")
+    nyast = max(re.findall(r'href="[^"]*/(\d{4}-\d{2}-\d{2})-laget-pa-elmarknaden[^"]*"', lista))
+    if nyast > pub_datum.strftime("%Y-%m-%d"):
+        print(f"VARNING: listsidan har en rapport daterad {nyast} vars länk inte går att tolka – den från {pub_datum:%Y-%m-%d} används.", file=sys.stderr)
     url = m.group(1) if m.group(1).startswith("http") else BAS + m.group(1)
     publicerad = f"{m.group(2)}-{m.group(3)}-{m.group(4)}"
     vnr, ar = int(m.group(5)), int(m.group(6))
+    try:
+        datetime.fromisocalendar(ar, vnr, 1)
+    except ValueError:
+        fel(f"rapportlänkens vecka finns inte ({ar}-W{vnr:02d})")
+    sparad = befintlig_publicerad()
+    if sparad and pub_datum < sparad:
+        print(f"VARNING: nyaste rapporten på listsidan ({publicerad}) är äldre än den sparade ({sparad:%Y-%m-%d}) – den sparade ligger kvar.", file=sys.stderr)
+        return
 
+    kontakt(False)
     try:
         sida = hamta(url)
     except Exception as e:  # noqa: BLE001
         ej_nadd("Ei:s veckosida", e)
+    kontakt(True)
     kropp = re.sub(r"<script.*?</script>|<style.*?</style>", "", sida, flags=re.S)
     text = html.unescape(re.sub(r"<[^>]+>", " ", kropp))
     text = re.sub(r"\s+", " ", text)
@@ -116,7 +151,7 @@ def main():
         if not (-500 <= spot[omr]["medel"] <= 4000 and -1e6 <= andr <= 1e6):
             fel(f"orimligt spotpris för {omr}: {spot[omr]['medel']} EUR/MWh, {andr} % (Ei kan ha ändrat format)")
 
-    rubrik = re.search(r"Läget på elmarknaden - vecka (\d{1,2}) (\d{4})", text)
+    rubrik = re.search(r"Läget på elmarknaden\s*[-–]\s*vecka (?:\d{1,2}\s*[-–]\s*)?(\d{1,2}) (\d{4})", text)
     if rubrik and (int(rubrik.group(1)), int(rubrik.group(2))) != (vnr, ar):
         fel("veckonummer i rubriken stämmer inte med länken")
 

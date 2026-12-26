@@ -96,7 +96,7 @@ POANG = [
 def hamta(url, max_bytes=3_000_000, forsok=2):
     for i in range(forsok):
         try:
-            with OPENER.open(urllib.request.Request(url, headers=UA), timeout=40) as r:
+            with OPENER.open(urllib.request.Request(url, headers=UA), timeout=20) as r:
                 return r.read(max_bytes)
         except Exception as e:  # noqa: BLE001
             if i == forsok - 1:

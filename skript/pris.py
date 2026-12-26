@@ -34,7 +34,8 @@ def hamta(dag, omrade):
     """Returnerar svaret från källan, eller None om filen inte finns än (404)."""
     if os.environ.get("SIMULERA_FEL") == "pris":
         raise RuntimeError("simulerat fel")
-    url = URL.format(y=dag.strftime("%Y"), md=dag.strftime("%m-%d"), o=omrade)
+    # Källans mellanlager sparar svaren i sju dygn. Tillägget ger alltid ett färskt svar, så att rättade priser kommer med.
+    url = URL.format(y=dag.strftime("%Y"), md=dag.strftime("%m-%d"), o=omrade) + "?t=%d" % time.time()
     req = urllib.request.Request(url, headers={"User-Agent": "abbes-verktyg-for-el (GitHub Actions, varje timme + omforsok kl 13)"})
     for forsok in range(3):
         try:
